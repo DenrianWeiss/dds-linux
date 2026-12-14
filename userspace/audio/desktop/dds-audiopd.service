@@ -1,0 +1,18 @@
+[Unit]
+Description=RG DDS vendor audio DSP listener
+After=local-fs.target
+ConditionPathExists=/dev/adsprpc-smd
+ConditionPathExists=/opt/dds-audio/vendor/bin/audioadsprpcd
+
+[Service]
+RootDirectory=/opt/dds-audio
+Environment=LD_LIBRARY_PATH=/vendor/lib64:/system/lib64
+Environment="ADSP_LIBRARY_PATH=/vendor/dsp;/dsp"
+BindReadOnlyPaths=/usr/lib/firmware/adsp:/vendor/dsp /usr/lib/firmware/adsp:/dsp
+BindReadOnlyPaths=/proc:/proc /sys:/sys
+BindPaths=/dev/adsprpc-smd -/dev/adsprpc-smd-secure /dev/dma_heap /dev/null /dev/urandom
+ExecStart=/vendor/bin/audioadsprpcd audiopd
+NoNewPrivileges=true
+CapabilityBoundingSet=
+PrivateNetwork=true
+ProtectHome=true

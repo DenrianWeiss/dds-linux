@@ -1,0 +1,61 @@
+#!/bin/bash
+# SG_CLIFFS7P, 3+4+1 topology. Vendor init.kernel.post_boot-cliffs_default_3_4_1.sh.
+set -euo pipefail
+[[ $(cat /sys/devices/soc0/machine) == SG_CLIFFS7P ]]
+cd /sys/devices/system/cpu/bus_dcvs
+ddr=DDR/24091000.qcom,bwmon-ddr
+llcc=LLCC/240b7400.qcom,bwmon-llcc
+prime=DDR/soc:qcom,memlat:ddr:prime
+for n in "$ddr" "$llcc" "$prime"; do test -d "$n"; done
+set_value() {
+    local path=$1 value=$2 actual
+    printf '%s\n' "$value" >"$path"
+    actual=$(xargs <"$path")
+    if [[ $actual != "$value" ]]; then
+        echo "$path expected $value read $actual" >&2
+        return 1
+    fi
+}
+# Program both bandwidth monitors before releasing any startup boost.
+for n in "$ddr" "$llcc"; do
+    if [[ $n == "$ddr" ]]; then
+        set_value "$n/mbps_zones" '2086 5931 7980 10437 12157 14060 16113'
+    else
+        set_value "$n/mbps_zones" '4577 7110 9155 12298 14236 16265'
+    fi
+    set_value "$n/sample_ms" 4
+    set_value "$n/io_percent" 80
+    set_value "$n/hist_memory" 20
+    set_value "$n/down_thres" 30
+    set_value "$n/guard_band_mbps" 0
+    set_value "$n/up_scale" 250
+    set_value "$n/idle_mbps" 1600
+    set_value "$n/window_ms" 40
+done
+set_value DDR/soc:qcom,memlat:ddr:prime-latfloor/ipm_ceil 25000
+set_value DDRQOS/soc:qcom,memlat:ddrqos:prime-latfloor/ipm_ceil 6000
+set_value L3/soc:qcom,memlat:l3:gold/ipm_ceil 4000
+set_value L3/soc:qcom,memlat:l3:prime/ipm_ceil 20000
+set_value DDRQOS/soc:qcom,memlat:ddrqos:gold/ipm_ceil 50
+set_value DDRQOS/soc:qcom,memlat:ddrqos:prime/ipm_ceil 100
+set_value "$prime/freq_scale_floor_mhz" 1500
+set_value "$prime/freq_scale_ceil_mhz" 2726
+set_value "$prime/freq_scale_pct" 25
+declare -A old
+buses=(DDR DDRQOS L3 LLCC)
+for bus in "${buses[@]}"; do
+    old[$bus]=$(cat "$bus/boost_freq")
+    [[ ${old[$bus]} =~ ^[0-9]+$ ]]
+    [[ $(cat "$bus/hw_min_freq") =~ ^[0-9]+$ ]]
+done
+restore_boost() {
+    for bus in "${buses[@]}"; do
+        echo "${old[$bus]}" >"$bus/boost_freq"
+    done
+}
+trap restore_boost ERR
+for bus in "${buses[@]}"; do
+    set_value "$bus/boost_freq" "$(cat "$bus/hw_min_freq")"
+done
+trap - ERR
+echo 'DDS bus scaling active'

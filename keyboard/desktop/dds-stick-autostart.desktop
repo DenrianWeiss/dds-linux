@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=DDS Stick Mouse
+Exec=/usr/local/bin/dds-keyboard --restore
+OnlyShowIn=KDE;
+NoDisplay=true

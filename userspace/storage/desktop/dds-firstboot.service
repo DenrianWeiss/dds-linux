@@ -1,0 +1,17 @@
+[Unit]
+Description=RG DDS first SD boot
+After=dds-hardware.service dds-exitrd.service systemd-logind.service
+Before=display-manager.service
+ConditionPathExists=/var/lib/dds-setup/pending
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/dds/firstboot
+TimeoutStartSec=infinity
+LimitCORE=0
+UMask=0077
+RuntimeDirectory=dds-setup
+Environment=LC_ALL=C.UTF-8
+
+[Install]
+WantedBy=multi-user.target

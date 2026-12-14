@@ -1,0 +1,81 @@
+#!/usr/bin/python3
+"""Mirror the vendor charger indicator on the DDS during Debian operation."""
+import errno
+from pathlib import Path
+import signal
+import socket
+import time
+
+POWER = Path('/sys/class/power_supply')
+LEDS = Path('/sys/class/leds')
+
+
+def read(path):
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return ''
+
+
+def target(power):
+    # The UCSI source-psy describes power offered to a peripheral, not input.
+    if read(power/'usb/online') != '1':
+        return (0, 0)
+    level = read(power/'battery/capacity')
+    full = read(power/'battery/status') == 'Full'
+    if not full and not (level.isdecimal() and 0 <= int(level) <= 100):
+        return None
+    return (1, 10 if full or int(level) >= 90 else 0)
+
+
+def apply(leds, values, owned):
+    for name, value in zip(('blue', 'green'), values):
+        path = leds/name
+        old = read(path/'brightness')
+        if '[none]' not in read(path/'trigger') or not old.isdecimal():
+            owned.pop(name, None)
+            continue
+        if old != str(owned.get(name, 0)):
+            # Never override an independent LED user or kernel trigger.
+            owned.pop(name, None)
+            continue
+        if value != int(old):
+            (path/'brightness').write_text(str(value)+'\n')
+            owned[name] = value
+
+
+def main():
+    if read(Path('/sys/devices/soc0/machine')) != 'SG_CLIFFS7P':
+        return
+    def stop(*_):
+        raise SystemExit
+    signal.signal(signal.SIGTERM, stop)
+    owned = {}
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, 15) as sock:
+        sock.bind((0, 1))
+        deadline = 0
+        try:
+            while True:
+                if time.monotonic() >= deadline:
+                    values = target(POWER)
+                    if values is not None:
+                        apply(LEDS, values, owned)
+                    deadline = time.monotonic() + (30 if values is not None else 2)
+                sock.settimeout(max(.01, deadline-time.monotonic()))
+                try:
+                    event, sender = sock.recvfrom(8192)
+                except TimeoutError:
+                    continue
+                except OSError as exc:
+                    if exc.errno != errno.ENOBUFS:
+                        raise
+                    deadline = 0
+                    continue
+                if sender[0] == 0 and b'SUBSYSTEM=power_supply' in event.split(b'\0'):
+                    deadline = min(deadline, time.monotonic()+.25)
+        finally:
+            apply(LEDS, (0, 0), owned)
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,280 @@
+#!/usr/bin/python3
+"""Touch controls for the built-in DDS desktop, using the active user's session."""
+import os, subprocess, sys, time
+from pathlib import Path
+import threading
+import dds_audio as audio
+import gi
+gi.require_version('Gtk','3.0')
+from gi.repository import Gtk, Gio, GLib, Gdk
+
+def read(p,default=''):
+    try:
+        return Path(p).read_text().strip()
+    except OSError:
+        return default
+
+def power_text():
+    base='/sys/class/power_supply/'
+    cap=read(base+'battery/capacity')
+    state=read(base+'battery/status')
+    temp=read(base+'battery/temp')
+    fan=read('/sys/class/gpio_pwm/duty')
+    info=['电量 '+cap+'%' if cap.isdecimal() and int(cap)<=100 else '电量未知']
+    if read(base+'usb/online')=='1':
+        kind='USB PD' if '[PD]' in read(base+'usb/usb_type') else 'USB'
+        info.append(kind+' '+{'Full':'已充满','Charging':'充电中','Not charging':'未充电',
+                             'Discharging':'放电中'}.get(state,'已连接'))
+    elif state=='Discharging':
+        info.append('电池供电')
+    if temp.removeprefix('-').isdecimal():
+        info.append(f'电池 {int(temp)/10:.1f}℃')
+    info.append('风扇'+(f' PWM {round(int(fan)*100/255)}%' if fan.isdecimal() else ''))
+    return '　'.join(info)
+
+def output(*args):
+    return subprocess.check_output(args,text=True,stderr=subprocess.DEVNULL,timeout=2).strip()
+
+def session():
+    ident=os.getenv('XDG_SESSION_ID','')
+    if not ident.isdecimal() or read('/run/systemd/seats/seat0').find('ACTIVE='+ident+'\n')<0:
+        ident=output('loginctl','show-seat','seat0','-p','ActiveSession','--value')
+    if not ident.isdecimal():
+        raise RuntimeError('no graphical login')
+    return '/org/freedesktop/login1/session/_3'+ident[0]+ident[1:]
+
+def change_light(name,value):
+    if read('/sys/class/backlight/'+name+'/brightness','0')=='0':
+        raise RuntimeError('backlight off')
+    subprocess.run(['busctl','call','org.freedesktop.login1',session(),
+        'org.freedesktop.login1.Session','SetBrightness','ssu','backlight',name,str(int(value))],
+        check=True,timeout=2)
+
+class Panel(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id='org.dds.QuickControls')
+        self.pending={}
+    def do_activate(self):
+        old=self.get_active_window()
+        if old:
+            old.close()
+            return
+        win=Gtk.ApplicationWindow(application=self,title='RG DDS · 快捷控制')
+        win.set_default_size(760,490)
+        win.set_keep_above(True)
+        win.set_resizable(False)
+        win.connect('key-press-event',lambda w,e: w.close() if e.keyval==Gdk.KEY_Escape else False)
+        grid=Gtk.Grid(row_spacing=12,column_spacing=12,margin=22,column_homogeneous=True)
+        win.add(grid)
+        status=Gtk.Label()
+        notice_until=0
+        def notice(message):
+            nonlocal notice_until
+            notice_until=time.monotonic()+5
+            status.set_text(message)
+        def show_power(text):
+            if alive and time.monotonic()>=notice_until:
+                status.set_markup('<span size="large" weight="bold">'+text+'</span>')
+            return False
+        status.set_text('正在读取电源状态…')
+        grid.attach(status,0,0,6,1)
+        def commit(key,fn,value):
+            self.pending.pop(key,None)
+            try:
+                fn(value)
+            except (OSError,RuntimeError,subprocess.SubprocessError):
+                notice('设置未生效，请确认屏幕已点亮且桌面会话处于活动状态')
+            return False
+        def changed(slider,name,fn):
+            if name in self.pending:
+                GLib.source_remove(self.pending[name])
+            self.pending[name]=GLib.timeout_add(80,commit,name,fn,slider.get_value())
+        def row(i,title,value,low,fn):
+            grid.attach(Gtk.Label(label=title),0,i,1,1)
+            scale=Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL,low,100,1)
+            scale.set_value(value)
+            scale.set_value_pos(Gtk.PositionType.RIGHT)
+            scale.set_size_request(-1,48)
+            scale.set_digits(0)
+            scale.change_id=scale.connect('value-changed',changed,title,fn)
+            grid.attach(scale,1,i,5,1)
+            return scale
+        for i,title in enumerate(['上屏亮度','下屏亮度']):
+            name=f'panel{i}-backlight'
+            path='/sys/class/backlight/'+name
+            limit=int(read(path+'/max_brightness','255'))
+            value=int(read(path+'/brightness','0'))
+            row(i+1,title,round(100*value/limit),5,
+                lambda v,n=name,m=limit:change_light(n,round(m*v/100)))
+        routes=Gtk.ComboBoxText()
+        routes.set_size_request(-1,44)
+        grid.attach(Gtk.Label(label='声音输出'),0,4,1,1)
+        grid.attach(routes,1,4,5,1)
+        current=None
+        last=None
+        busy=False
+        alive=True
+        def adjust(v):
+            audio.volume(current,v)
+        slider=row(3,'音量',0,0,adjust)
+        slider.set_sensitive(False)
+        def select_route(widget):
+            nonlocal last
+            if last is None:
+                return
+            key=widget.get_active_id()
+            if not key:
+                return
+            target=None if key=='auto' else last[0].get(key)
+            if key!='auto' and target is None:
+                return
+            if '音量' in self.pending:
+                GLib.source_remove(self.pending.pop('音量'))
+            slider.set_sensitive(False)
+            try:
+                audio.select(target)
+            except (RuntimeError,OSError,ValueError,subprocess.SubprocessError):
+                notice('输出设备已变化，请重新选择')
+            last=(last[0],None,object())
+        selected=routes.connect('changed',select_route)
+        def display_state(result):
+            nonlocal busy,last,current
+            busy=False
+            if not alive or routes.get_property('popup-shown'):
+                return False
+            if result is None:
+                routes.set_sensitive(False)
+                slider.set_sensitive(False)
+                return False
+            nodes,active,configured,value=result
+            if active!=current and '音量' in self.pending:
+                GLib.source_remove(self.pending.pop('音量'))
+            current=active
+            if last!=result[:3]:
+                routes.handler_block(selected)
+                routes.remove_all()
+                label=active.title if active else '等待设备'
+                routes.append('auto','自动 · '+label)
+                for node in nodes.values():
+                    routes.append(node.name,node.title)
+                if configured and configured not in nodes:
+                    routes.append('missing','首选设备离线 · '+label)
+                routes.set_active_id(('missing' if configured not in nodes else configured)
+                                     if configured else 'auto')
+                routes.handler_unblock(selected)
+                last=result[:3]
+            routes.set_sensitive(True)
+            slider.set_sensitive(value is not None)
+            if value is not None and '音量' not in self.pending and not (
+                    slider.get_state_flags() & Gtk.StateFlags.ACTIVE):
+                slider.handler_block(slider.change_id)
+                slider.set_value(value)
+                slider.handler_unblock(slider.change_id)
+            return False
+        next_power=0
+        def poll():
+            nonlocal next_power
+            if time.monotonic()>=next_power:
+                GLib.idle_add(show_power,power_text())
+                next_power=time.monotonic()+5
+            try:
+                result=audio.snapshot()
+            except (ValueError,KeyError,TypeError,OSError,IndexError,subprocess.SubprocessError):
+                result=None
+            GLib.idle_add(display_state,result)
+        def refresh():
+            nonlocal busy
+            if not busy:
+                busy=True
+                threading.Thread(target=poll,daemon=True).start()
+            return True
+        def stop(*_):
+            nonlocal alive
+            alive=False
+            GLib.source_remove(timer)
+            for source in self.pending.values():
+                GLib.source_remove(source)
+            self.pending.clear()
+        timer=GLib.timeout_add(1200,refresh)
+        win.connect('destroy',stop)
+        refresh()
+        profiles=Gtk.ComboBoxText()
+        for key,label in [('dynamic','动态省电'),('balanced','原厂均衡'),
+                          ('performance','原厂性能'),('turbo','原厂高性能')]:
+            profiles.append(key,label)
+        def current_mode():
+            return read('/run/dds-profile/mode','dynamic')
+        profiles.set_active_id(current_mode())
+        def profile_changed(widget):
+            mode=widget.get_active_id()
+            if not mode or mode==current_mode(): return
+            try:
+                subprocess.run(['systemctl','--no-ask-password','start',f'dds-profile@{mode}.service'],
+                               check=True,timeout=12)
+                if current_mode()!=mode: raise RuntimeError()
+                notice('本次开机使用'+widget.get_active_text()+'，重启后恢复动态省电')
+            except (RuntimeError,OSError,subprocess.SubprocessError):
+                widget.set_active_id(current_mode())
+                notice('未切换性能模式，请检查温控限制或桌面会话')
+        profiles.connect('changed',profile_changed)
+        grid.attach(Gtk.Label(label='性能模式'),0,5,1,1)
+        profiles.set_size_request(-1,44)
+        profiles.set_sensitive(Path('/run/dds-profile/mode').exists())
+        grid.attach(profiles,1,5,3,1)
+        def launch(button,cmd):
+            try:
+                if cmd: subprocess.Popen(cmd)
+                win.close()
+            except OSError:
+                notice('应用尚未安装')
+        cooling=Gtk.Button(label='风扇曲线')
+        cooling.connect('clicked',launch,['/usr/local/sbin/dds-fan','--editor'])
+        grid.attach(cooling,4,5,2,1)
+        for i,(label,cmd) in enumerate([
+                ('网络连接',['systemsettings','kcm_networkmanagement']),('蓝牙',['systemsettings','kcm_bluetooth']),
+                ('手柄设置',['dds-pad-test']),('应用菜单',['krunner']),
+                ('扩展到外屏',['dds-layout','--external','extend']),
+                ('关闭外屏',['dds-layout','--external','off']),
+                ('截图与投屏',['dds-cast']),('显示设置',['systemsettings']),
+                ('音频设置',['pavucontrol']),('输入法设置',['fcitx5-configtool']),
+                ('显示桌面',['xdotool','key','super+d']),('性能浮窗',['dds-monitor']),('手柄映射',['dds-map']),('关闭',None)]):
+            button=Gtk.Button(label=label)
+            button.set_size_request(-1,48)
+            if cmd in (['systemsettings'],['dds-pad-test'],['dds-cast']):
+                display_menu=Gtk.Menu()
+                choices=([('游戏手柄调节','dds-gamepad'),('手柄测试','dds-pad-test')]
+                         if cmd==['dds-pad-test'] else
+                         [('截图与录屏','dds-capture'),('无线投屏','dds-cast')] if cmd==['dds-cast'] else
+                         [('夜间显示','dds-night-panel'),('显示器布局','systemsettings')])
+                for title,option in choices:
+                    item=Gtk.MenuItem(label=title)
+                    item.set_size_request(180,48)
+                    item.connect('activate',launch,[option,'kcm_kscreen'] if option=='systemsettings' else [option])
+                    display_menu.append(item)
+                display_menu.show_all()
+                button.connect('clicked',lambda b: b.display_menu.popup_at_widget(b,Gdk.Gravity.NORTH_EAST,Gdk.Gravity.SOUTH_EAST,None))
+                button.display_menu=display_menu
+            elif cmd==['dds-monitor']:
+                menu=Gtk.Menu()
+                for title,option in [('显示在下屏','--bottom'),('显示在上屏','--top'),('关闭浮窗','--off')]:
+                    item=Gtk.MenuItem(label=title)
+                    item.set_size_request(180,48)
+                    item.connect('activate',launch,['dds-monitor',option])
+                    menu.append(item)
+                menu.show_all()
+                button.connect('clicked',lambda b: menu.popup_at_widget(b,Gdk.Gravity.NORTH_EAST,Gdk.Gravity.SOUTH_EAST,None))
+                button.hud_menu=menu
+            else:
+                button.connect('clicked',launch,cmd)
+            if i >= 10:
+                grid.attach(button,i-8,9,1,1)
+            else:
+                grid.attach(button,(i%3)*2,6+i//3,2,1)
+        win.show_all()
+        display=Gdk.Display.get_default()
+        geom=max((display.get_monitor(i).get_geometry() for i in range(display.get_n_monitors())),key=lambda g:g.y)
+        width,height=win.get_size()
+        win.move(geom.x+max(0,(geom.width-width)//2),geom.y+max(0,(geom.height-height)//2))
+
+if __name__=='__main__':
+    sys.exit(Panel().run(sys.argv))

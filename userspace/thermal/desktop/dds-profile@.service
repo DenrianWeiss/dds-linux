@@ -1,0 +1,13 @@
+[Unit]
+Description=RG DDS CPU and GPU profile %i
+After=dds-hardware.service dds-fan.service
+ConditionPathExists=/sys/devices/soc0/machine
+ConditionPathExists=/sys/class/kgsl/kgsl-3d0/min_pwrlevel
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/dds-profile %i
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+TimeoutStartSec=10

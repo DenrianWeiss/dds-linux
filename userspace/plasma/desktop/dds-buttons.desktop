@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=RG DDS board shortcuts
+Name[zh_CN]=掌机机身快捷键
+Exec=/usr/local/bin/dds-buttons
+OnlyShowIn=KDE;

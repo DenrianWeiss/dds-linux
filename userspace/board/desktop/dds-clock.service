@@ -1,0 +1,21 @@
+[Unit]
+Description=Restore DDS offline time from the PMIC counter
+DefaultDependencies=no
+After=local-fs.target systemd-journald.service systemd-remount-fs.service
+Before=time-set.target systemd-timesyncd.service sysinit.target shutdown.target
+Conflicts=shutdown.target
+ConditionPathExists=/sys/class/rtc/rtc0/since_epoch
+ConditionPathExists=/sys/devices/soc0/serial_number
+
+[Service]
+Type=oneshot
+StateDirectory=dds-clock
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/local/sbin/dds-clock boot
+CapabilityBoundingSet=CAP_SYS_TIME
+NoNewPrivileges=true
+TimeoutStartSec=10
+
+[Install]
+WantedBy=sysinit.target

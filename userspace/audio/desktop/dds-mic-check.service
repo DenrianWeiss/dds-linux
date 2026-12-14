@@ -1,0 +1,20 @@
+[Unit]
+Description=RG DDS local microphone level test (two seconds)
+After=dds-hardware.service dds-pd.service
+ConditionPathExists=/dev/aud_pasthru_adsp
+
+[Service]
+Group=audio
+LimitRTPRIO=12
+BindReadOnlyPaths=/proc:/opt/dds-agm/proc
+BindPaths=/sys/kernel/snd_card/card_state:/opt/dds-agm/sys/kernel/snd_card/card_state
+BindPaths=/dev/snd:/opt/dds-agm/dev/snd /dev/dma_heap:/opt/dds-agm/dev/dma_heap
+BindPaths=/dev/aud_pasthru_adsp:/opt/dds-agm/dev/aud_pasthru_adsp /dev/msm_audio_ion:/opt/dds-agm/dev/msm_audio_ion /dev/msm_audio_ion_cma:/opt/dds-agm/dev/msm_audio_ion_cma
+BindPaths=/dev/null:/opt/dds-agm/dev/null /dev/urandom:/opt/dds-agm/dev/urandom /dev/zero:/opt/dds-agm/dev/zero
+NoNewPrivileges=true
+ProtectHome=true
+CapabilityBoundingSet=CAP_SYS_CHROOT
+Type=oneshot
+ExecStart=/usr/local/sbin/dds-mic-check
+TimeoutStartSec=10
+LimitCORE=0

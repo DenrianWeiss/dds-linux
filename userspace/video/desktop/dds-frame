@@ -1,0 +1,113 @@
+#!/usr/bin/python3
+"""Render a native-resolution RG DDS dual screenshot with a transparent shell."""
+import cairo,math,os,runpy,subprocess,sys,tempfile,time
+from pathlib import Path
+
+def render(src,dest):
+    shot=cairo.ImageSurface.create_from_png(str(src))
+    if (shot.get_width(),shot.get_height())!=(1200,1440):raise ValueError('双屏尺寸不匹配')
+    out=cairo.ImageSurface(cairo.FORMAT_ARGB32,1680,1856)
+    c=cairo.Context(out)
+    def rgb(h):return tuple(v/255 for v in bytes.fromhex(h))
+    def rect(x,y,w,h,r,fill,stroke=None):
+        c.new_path()
+        for i,(a,b) in enumerate([(x+w-r,y+r),(x+w-r,y+h-r),(x+r,y+h-r),(x+r,y+r)]):
+            c.arc(a,b,r,(i-1)*math.pi/2,i*math.pi/2)
+        c.close_path()
+        if isinstance(fill,str):c.set_source_rgb(*rgb(fill))
+        else:
+            g=cairo.LinearGradient(x,y,x,y+h)
+            for i,col in enumerate(fill):g.add_color_stop_rgb(i/(len(fill)-1),*rgb(col))
+            c.set_source(g)
+        c.fill_preserve()
+        if stroke:
+            c.set_line_width(2)
+            c.set_source_rgb(*rgb(stroke))
+            c.stroke()
+        c.new_path()
+    def disc(x,y,r,col,edge=None):rect(x-r,y-r,2*r,2*r,r,col,edge)
+    rim=['59616c','282e37','1d222b','13171e']
+    cap=['454d58','272e37']
+    for y,h in [(28,844),(917,910)]:
+        rect(31,y,1618,h,96,'0a0d11')
+        rect(34,y+2,1612,h-11,93,rim,'444e59')
+        rect(43,y+9,1594,h-29,86,['333b46','252b34'],'525b66')
+    rect(60,52,1560,786,70,['161b22','090c11'],'050709')
+    for x in (97,1583):
+        for y in (105,779):disc(x,y,13,'1f242d','080a0c')
+    rect(97,859,1486,69,32,['111419','68717e','262b32','101318'])
+    for x,w in [(100,265),(386,908),(1315,265)]:
+        rect(x,857,w,74,18,['1c222b','5a646e','313841','101318'],'15171b')
+    rect(760,886,160,9,4,'1a2026')
+    rect(809,887,62,6,3,'5edabe')
+    rect(323,967,1034,800,39,'11151c','515865')
+    for x,y,w,offset in [(240,84,1200,0),(360,1004,960,720)]:
+        rect(x-10,y-10,w+20,740,14,'040507','292f38')
+        c.save()
+        c.rectangle(x,y,w,720)
+        c.clip()
+        c.set_source_surface(shot,240,y-offset)
+        c.paint()
+        c.restore()
+    for x in (185,1495):
+        for row in range(3):
+            for col in range(7):
+                disc(x+16*(col-3),436+16*row,4,'050609','242931')
+        disc(x,1142,110,'151a20','535b63')
+        disc(x,1142,98,'090c10')
+        disc(x,1142,85,rim,'08090d')
+        disc(x,1138,73,['414952','1a1e26'],'59616c')
+        disc(x,1138,57,['21262d','353c45'],'14181d')
+        for dx in (-42,42):
+            rect(x+dx-29,1664,58,24,12,'0a0d10','434952')
+            rect(x+dx-25,1665,50,18,9,cap)
+    c.save()
+    c.translate(185,1444)
+    for i in range(4):
+        rect(-33,-109,66,110,9,'0c0f14','555c65')
+        c.rotate(math.pi/2)
+    for i in range(4):
+        rect(-28,-104,56,111,6,'20252d')
+        c.move_to(-12,-68);c.line_to(0,-84);c.line_to(12,-68);c.close_path()
+        c.set_source_rgb(*rgb('555e69'));c.fill()
+        c.rotate(math.pi/2)
+    c.restore()
+    for txt,dx,dy,col in [('X',0,-77,'7fc1f2'),('Y',-77,0,'83d8af'),('A',77,0,'ff827e'),('B',0,77,'f7ce78')]:
+        x,y=1495+dx,1444+dy
+        disc(x,y,47,'0c1016','4a505a')
+        disc(x,y-3,41,cap,'16191d')
+        c.select_font_face('DejaVu Sans',0,1);c.set_font_size(32)
+        a,b,w,h,*_=c.text_extents(txt)
+        c.move_to(x-w/2-a,y-h/2-b-3);c.set_source_rgb(*rgb(col));c.show_text(txt)
+    rect(786,1774,108,28,14,'11141a','4d545c')
+    rect(790,1775,100,22,11,cap)
+    rect(823,1785,34,3,1,'aab2ba')
+    out.write_to_png(str(dest))
+
+def capture():
+    api=runpy.run_path('/usr/local/bin/dds-capture',run_name='dds_frame_capture')
+    folder=Path.home()/'Pictures'/'DDS'
+    folder.mkdir(mode=0o700,parents=True,exist_ok=True)
+    time.sleep(.75)
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        if not api['ready']():raise RuntimeError('请解锁并恢复双屏布局')
+        import shutil
+        from datetime import datetime
+        if shutil.disk_usage(folder).free < api['minimum']:raise RuntimeError('空间不足')
+        gdk=api['Gdk']
+        raw=Path(tmp)/datetime.now().strftime('DDS-%Y%m%d-%H%M%S-%f-双屏.png')
+        screen=gdk.pixbuf_get_from_window(gdk.get_default_root_window(),0,0,1200,1440)
+        if screen is None or not api['ready']():raise RuntimeError('双屏状态变化或截图失败')
+        screen.savev(str(raw),'png',[],[])
+        result=folder/raw.name.replace('双屏','带壳')
+        frame=Path(tmp)/'frame.png'
+        render(raw,frame)
+        frame.chmod(0o600)
+        os.link(frame,result)
+        return result
+if __name__=='__main__':
+    try:msg=str(capture())
+    except Exception as exc:
+        subprocess.run(['notify-send','截图失败',str(exc)])
+        raise
+    subprocess.run(['notify-send','带壳截图已保存',msg])

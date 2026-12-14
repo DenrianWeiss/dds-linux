@@ -1,0 +1,124 @@
+#!/usr/bin/python3
+"""One virtual direct-touch device per mapping session. Only accepts bounded touches."""
+import fcntl
+import os
+import pwd
+import socket
+import struct
+import time
+from pathlib import Path
+
+EVENT=struct.Struct('<qqHHi')
+CONTACT=struct.Struct('<BBHH')
+NAME=b'RG DDS Game Touch'
+
+
+def authorized(uid):
+    from gi.repository import Gio,GLib
+    seat=Path('/run/systemd/seats/seat0').read_text().splitlines()
+    sid=next((v[7:] for v in seat if v.startswith('ACTIVE=')), '')
+    if not sid.isdecimal() or f'ACTIVE_UID={uid}' not in seat:
+        return False
+    for panel in Path('/sys/class/backlight').glob('panel*-backlight/brightness'):
+        if panel.read_text().strip()=='0':
+            return False
+    bus=Gio.bus_get_sync(Gio.BusType.SYSTEM,None)
+    path='/org/freedesktop/login1/session/_3'+sid[0]+sid[1:]
+    data=bus.call_sync('org.freedesktop.login1',path,'org.freedesktop.DBus.Properties','GetAll',
+        GLib.Variant('(s)',('org.freedesktop.login1.Session',)),None,Gio.DBusCallFlags.NONE,500,None).unpack()[0]
+    return data['Active'] and data['Type']=='x11' and not data['LockedHint'] and data['User'][0]==uid
+
+
+def create(fd):
+    def setbit(n,v):
+        fcntl.ioctl(fd,0x40045500+n,v)
+    setbit(100,1)
+    setbit(101,330)  # BTN_TOUCH
+    setbit(100,3)
+    setbit(110,1)    # INPUT_PROP_DIRECT
+    fcntl.ioctl(fd,0x405c5503,struct.pack('<4H80sI',6,0x484b,0xdd7,1,NAME,0))
+    for axis,limit,res in ((0,65535,320),(1,65535,320),(47,9,0),(53,65535,320),(54,65535,320),(57,65535,0)):
+        setbit(103,axis)
+        fcntl.ioctl(fd,0x401c5504,struct.pack('<H2x6i',axis,0,0,limit,0,0,res))
+    fcntl.ioctl(fd,0x5501)
+
+
+class Slots:
+    def __init__(self,fd):
+        self.fd=fd
+        self.down={}
+        self.track=0
+
+    def change(self,key,pressed,x,y):
+        if key>=10 or pressed>1:
+            raise ValueError('invalid contact')
+        if not pressed and key not in self.down:
+            return
+        events=[]
+        if not self.down or (not pressed and len(self.down)==1):
+            events.append((1,330,pressed))
+        events.append((3,47,key))
+        if pressed:
+            if key not in self.down:
+                self.track=(self.track+1)%65536
+                events.append((3,57,self.track))
+            events.extend([(3,53,x),(3,54,y)])
+            self.down[key]=(x,y)
+        else:
+            events.append((3,57,-1))
+            del self.down[key]
+        if self.down:
+            px,py=next(iter(self.down.values()))
+            events.extend([(3,0,px),(3,1,py)])
+        events.append((0,0,0))
+        packet=b''.join(EVENT.pack(0,0,*ev) for ev in events)
+        if os.write(self.fd,packet)!=len(packet):
+            raise OSError('short touch write')
+
+    def clear(self):
+        for key in list(self.down):
+            self.change(key,0,0,0)
+
+
+def serve(client):
+    _,uid,_=struct.unpack('3i',client.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+    if uid!=pwd.getpwnam('dds').pw_uid or not authorized(uid):
+        return
+    fd=os.open('/dev/uinput',os.O_WRONLY|os.O_CLOEXEC)
+    slots=Slots(fd)
+    try:
+        create(fd)
+        client.sendall(b'OK')
+        client.settimeout(.25)
+        last=check=time.monotonic()
+        while time.monotonic()-last<3:
+            if time.monotonic()>=check:
+                if not authorized(uid): break
+                check=time.monotonic()+.25
+            try:
+                data=client.recv(CONTACT.size+1)
+            except TimeoutError:
+                continue
+            if not data: break
+            last=time.monotonic()
+            if data==b'.': continue
+            if len(data)!=CONTACT.size: break
+            values=CONTACT.unpack(data)
+            if values[0]>=10 or values[1]>1: break
+            slots.change(*values)
+    finally:
+        try:
+            slots.clear()
+            time.sleep(.06)
+        finally:
+            os.close(fd)
+
+
+if __name__=='__main__':
+    with socket.socket(fileno=3) as listener:
+        listener.settimeout(2)
+        try:
+            with listener.accept()[0] as conn:
+                serve(conn)
+        except (TimeoutError,ConnectionError,ValueError):
+            pass

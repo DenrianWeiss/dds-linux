@@ -1,0 +1,12 @@
+[Unit]
+Description=Prepare RG DDS SD image shutdown
+After=local-fs.target
+ConditionPathIsMountPoint=/media/dds-card
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/dds-exitrd
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

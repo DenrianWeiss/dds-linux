@@ -1,0 +1,2 @@
+# Only the lower panel. Allow the active seat to suppress emulated mouse events.
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="fts_ts_sec", TAG+="uaccess"

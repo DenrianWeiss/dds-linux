@@ -1,0 +1,20 @@
+#!/bin/bash
+# Re-apply the original pinctrl state if a later firmware load discarded it.
+# Run before the desktop or backlight service has opened its input fds.
+set -euo pipefail
+d=/sys/bus/platform/drivers/gpio-keys
+k=soc:gpio_key
+dt=/sys/firmware/devicetree/base/soc/pinctrl@f000000/func_key/func_key_default/config
+test -L "$d/$k" || exit 0
+test -e "$d/$k/of_node/f11/gpios" || exit 0
+test -e "$dt/bias-pull-up" && test -e "$dt/input-enable" || exit 0
+grep -azqx gpio136 "$dt/pins" || exit 0
+test -r /sys/kernel/debug/gpio || exit 0
+# Never infer a failed pull-up from a pressed button.
+grep -Eq '^ gpio136 +: in +(low|high) +func0 .*no pull' /sys/kernel/debug/gpio || exit 0
+echo 'Restoring gpio-keys default pin configuration'
+trap 'if ! test -L "$d/$k"; then echo "$k" >"$d/bind"; fi' EXIT
+echo "$k" >"$d/unbind"
+echo "$k" >"$d/bind"
+udevadm settle --timeout=4 || true
+grep -E '^ gpio136 +: in +(low|high) +func0 .*pull up' /sys/kernel/debug/gpio

@@ -1,0 +1,50 @@
+set timeout 150
+set login dds
+if {[file exists work/username]} {
+ set f [open work/username r]
+ set login [string trim [read $f]]
+ close $f
+}
+set f [open work/password r]
+set pw [string trim [read $f]]
+close $f
+set mode [lindex $argv 0]
+set env(TERM) dumb
+spawn bash scripts/qemu.sh $mode
+match_max 1048576
+expect {
+ "rg-dds login:" {send "$login\r"}
+ timeout {exit 1}
+ eof {exit 2}
+}
+expect {
+ "Password:" {}
+ timeout {exit 3}
+ eof {exit 4}
+}
+log_user 0
+send "$pw\r"
+expect {
+ -re {[$] $} {}
+ timeout {exit 3}
+ eof {exit 4}
+}
+log_user 1
+send "unset HISTFILE; export DISPLAY=:0 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; t=\$(mktemp -d)\r"
+foreach file {scripts/test-capture.py} {
+ set data [exec python3 -c {import base64,gzip,sys;print(base64.b64encode(gzip.compress(open(sys.argv[1],"rb").read())).decode())} $file 2>@1]
+ set name [file tail $file]
+ for {set i 0} {$i < [string length $data]} {incr i 512} {
+  send "echo [string range $data $i [expr {$i+511}]] >>\$t/$name.txt\r"
+  after 50
+ }
+ send "base64 -d \$t/$name.txt | gzip -d >\$t/$name\r"
+}
+send "sleep 23; cd \$t; python3 test-capture.py && echo MAP-\$((6*7))-DONE; echo TEST-END\r"
+expect {
+ -exact "\r\nTEST-END" {}
+ timeout {exit 5}
+ eof {exit 6}
+}
+if {[string first "MAP-42-DONE" $expect_out(buffer)]<0} {exit 7}
+close

@@ -1,0 +1,37 @@
+#!/bin/bash
+# Build a fresh filesystem file only. Never open a partition or the running image for writing.
+set -euo pipefail
+umask 077
+die(){ echo "$*" >&2; exit 1; }
+[[ $EUID == 0 && $# == 5 ]] || die 'sudo dds-init-card ROOT.ext4.zst SHA256 NEW.ext4 SIZE_GiB LOGIN'
+payload=$1 digest=$2 dest=$3 size=$4 user=$5
+[[ -f $payload && $digest =~ ^[a-f0-9]{64}$ && $dest = /*.ext4 && ! -e $dest && ! -L $dest ]] || die 'Require trusted image and unused absolute destination'
+[[ $size =~ ^[1-9][0-9]{0,2}$ && $size -ge 4 && $size -le 512 ]] || die 'Size range 4..512 GiB'
+[[ $user =~ ^[a-z][a-z0-9_-]{0,30}$ && $user != root ]] || die 'Invalid login'
+folder=$(dirname "$dest")
+(( $(df -B1 --output=avail "$folder"|tail -1) > (size+1)*1024*1024*1024 )) || die 'Insufficient space'
+[[ $(sha256sum <"$payload"|cut -d' ' -f1) = "$digest" ]] || die 'SHA256 mismatch'
+tmp=$(mktemp "$folder/dds-init.XXXXXXXX")
+mnt=$(mktemp -d)
+cleanup(){
+    if mountpoint -q "$mnt"; then umount "$mnt" || return; fi
+    rmdir "$mnt"
+    if [[ -f $tmp ]]; then unlink "$tmp"; fi
+}
+trap cleanup EXIT
+zstd -dc "$payload" >"$tmp"
+[[ $(blkid -p -o value -s LABEL "$tmp") == DDS_ROOT && $(stat -c %s "$tmp") -le $((size*1024**3)) ]]
+e2fsck -fn "$tmp"
+truncate -s "${size}G" "$tmp"
+resize2fs "$tmp"
+mount -o loop,nosuid,nodev "$tmp" "$mnt"
+/usr/local/lib/dds/account.sh "$mnt" "$user"
+chroot "$mnt" passwd "$user"
+rm -f "$mnt/var/lib/dds-setup/pending"
+sync -f "$mnt"
+umount "$mnt"
+e2fsck -fn "$tmp"
+mv -nT "$tmp" "$dest"
+test ! -e "$tmp"
+sync -f "$dest"
+echo "Ready: $dest"

@@ -1,0 +1,1 @@
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="RG DDS SC7U22 Game", ATTRS{id/vendor}=="484b", ATTRS{id/product}=="0dd6", TAG+="uaccess"

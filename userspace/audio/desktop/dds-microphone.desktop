@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=RG DDS Microphone
+Name[zh_CN]=内置麦克风
+Exec=konsole -e /usr/local/bin/dds-microphone
+Icon=audio-input-microphone
+Categories=AudioVideo;Audio;

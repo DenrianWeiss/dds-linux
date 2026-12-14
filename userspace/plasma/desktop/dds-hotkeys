@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+channel=xfce4-keyboard-shortcuts
+bind_key() {
+    path="/commands/custom/$1"
+    if ! xfconf-query -c "$channel" -p "$path" >/dev/null 2>&1; then
+        xfconf-query -c "$channel" -p "$path" -n -t string -s "$2"
+    fi
+}
+bind_key XF86AudioLowerVolume '/usr/local/bin/dds-volume down'
+bind_key XF86AudioRaiseVolume '/usr/local/bin/dds-volume up'

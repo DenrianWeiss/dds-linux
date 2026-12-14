@@ -1,0 +1,12 @@
+[Unit]
+Description=RG DDS WCN6750 Bluetooth UART
+After=dds-hardware.service
+ConditionPathExists=/sys/module/qca_cld3_qca6750
+
+[Service]
+ExecStart=/usr/local/sbin/dds-bt
+ExecStop=/usr/local/sbin/dds-bt quiesce
+ExecStopPost=/usr/local/sbin/dds-bt stop
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,14 @@
+[Unit]
+Description=RG DDS six-axis motion input
+After=dds-hardware.service dds-sensors.service
+Requires=dds-sensors.service
+
+[Service]
+ExecStart=/usr/local/bin/dds-imu --evdev
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,27 @@
+#!/bin/bash
+# Launch a game with only the FF-capable DDS controller visible to SDL.
+set -eu
+if (( $# == 0 )); then
+    echo '用法  dds-play 游戏命令 [参数...]' >&2
+    exit 2
+fi
+if (( EUID == 0 )); then
+    echo '请用桌面普通用户运行游戏。' >&2
+    exit 1
+fi
+if ! systemctl is-active --quiet dds-rumble.service; then
+    systemctl start dds-rumble.service || exit 1
+fi
+ready() {
+    local path
+    for path in /sys/class/input/event*; do
+        if [[ -r "$path/device/name" && $(<"$path/device/name") == 'RG DDS Rumble' && -w /dev/input/${path##*/} ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+for i in {1..40}; do ready && break; sleep .1; done
+ready || { echo '震动手柄未就绪，请检查 dds-rumble 服务。' >&2; exit 1; }
+export SDL_GAMECONTROLLER_IGNORE_DEVICES="0x484b/0x1101${SDL_GAMECONTROLLER_IGNORE_DEVICES:+,$SDL_GAMECONTROLLER_IGNORE_DEVICES}"
+exec "$@"

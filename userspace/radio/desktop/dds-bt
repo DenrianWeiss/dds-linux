@@ -1,0 +1,56 @@
+#!/bin/bash
+set -eu
+pm=/sys/class/tty/ttyHS0/device/power/control
+saved=/run/dds-bt-runtime-pm
+get_radio() {
+    for radio in /sys/class/rfkill/rfkill*; do
+        if [ "$(cat "$radio/name")" = bt_power ]; then echo "$radio"; return; fi
+    done
+    return 1
+}
+if [ "${1:-}" = quiesce ]; then
+    for h in /sys/class/bluetooth/hci[0-9]*; do
+        [[ $(readlink -f "$h") == */ttyHS0/* ]] || continue
+        if [[ $(ls -1 /sys/class/bluetooth/ | grep -c '^hci[0-9]*$') == 1 ]]; then
+            timeout -k 1 4 bluetoothctl power off >/dev/null || true
+        fi
+    done
+    exit 0
+fi
+if [ "${1:-}" = stop ]; then
+    if [ -f "$saved" ]; then
+        cat "$saved" >"$pm"
+        unlink "$saved"
+    fi
+    if [ -f /run/dds-bt-powered ]; then
+        echo 0 >"$(get_radio)/state"
+        unlink /run/dds-bt-powered
+    fi
+    exit 0
+fi
+modprobe msm_geni_serial
+modprobe btpower
+modprobe hci_uart
+test -c /dev/ttyHS0
+test "$(cat /sys/module/hci_uart/parameters/dds_wcn6750)" = Y
+# The backup NVM contains a shared factory placeholder, not a unique address.
+# Keep Linux pairings separate from Android without modifying the firmware.
+identity=$(cat /sys/devices/soc0/serial_number 2>/dev/null || true)
+if [[ -z $identity || $identity == 0 ]]; then identity=$(cat /etc/machine-id); fi
+test -n "$identity"
+digest=$(printf 'dds-bt-v1/%s' "$identity" |sha256sum)
+echo "0x02${digest:0:10}" >/sys/module/btqca/parameters/dds_bdaddr
+# GENI runtime suspend loses controller responses after 150 ms of idle.
+radio=$(get_radio)
+# systemd-rfkill can restore power independently of the HCI transport.
+# Start from ROM instead of trying to apply another patch to a live image.
+if [ "$(cat "$radio/state")" = 1 ]; then
+    echo 0 >"$radio/state"
+fi
+sleep 1
+cat "$pm" >"$saved"
+echo on >"$pm"
+touch /run/dds-bt-powered
+echo 1 >"$radio/state"
+sleep .5
+exec /usr/bin/btattach -B /dev/ttyHS0 -P qca -S 115200

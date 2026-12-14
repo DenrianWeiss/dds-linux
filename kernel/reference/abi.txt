@@ -1,0 +1,3 @@
+Symbols indexed: 19738
+Module files: 583
+Missing or incompatible symbol references: 0

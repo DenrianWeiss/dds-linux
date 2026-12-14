@@ -1,0 +1,14 @@
+[Unit]
+Description=RG DDS USB serial debug port
+After=systemd-modules-load.service sys-kernel-config.mount
+ConditionPathExists=!/run/dds/xorg.conf
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/dds-usb start
+ExecStartPost=/usr/bin/systemctl --no-block start serial-getty@ttyGS0.service
+ExecStop=/usr/local/sbin/dds-usb stop
+
+[Install]
+WantedBy=multi-user.target

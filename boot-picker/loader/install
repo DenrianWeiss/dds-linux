@@ -1,0 +1,55 @@
+#!/dds/sh
+# Only a single removable SD partition is accepted. Never repartition a card.
+set -eu
+src=/dds/ram/root.ext4
+card=/dds/card
+dst=$card/dds-kde.ext4
+mkdir -p "$card"
+dev=
+for block in /dev/mmcblk*p*;do
+    [ -b "$block" ] || continue
+    id=${block##*/}
+    [ "$(cat /sys/block/${id%p*}/device/type)" = SD ] || continue
+    [ -z "$dev" ] || exit 1
+    dev=$block
+done
+[ -n "$dev" ]
+control label "$src"
+loop=$(losetup -f)
+losetup -r "$loop" "$src"
+trap 'umount /mnt 2>/dev/null || :; losetup -d "$loop"' EXIT
+mount -t ext4 -o ro,noload,nosuid,nodev,noexec "$loop" /mnt
+test -f /mnt/etc/dds-release
+test -f /mnt/usr/lib/systemd/systemd
+umount /mnt
+losetup -d "$loop"
+trap - EXIT
+mount -t exfat -o nosuid,nodev,noexec,umask=0077 "$dev" "$card"
+tmp=
+backup=
+cleanup(){
+    if [ -n "$backup" ] && [ ! -e "$dst" ];then
+        mv "$backup/dds-kde.ext4" "$dst" || :
+    fi
+    if [ -n "$tmp" ];then rm -f "$tmp";fi
+    sync
+    umount "$card"
+}
+trap cleanup EXIT
+if [ -e "$dst" ];then test -f "$dst"; control label "$dst";fi
+tmp=$(mktemp "$card/dds-stage.XXXXXXXX")
+sha256sum "$src" >/dds/ram/source.sha
+cat "$src" >"$tmp"
+sync
+sha256sum "$tmp" >/dds/ram/card.sha
+[ "$(cut -d' ' -f1 /dds/ram/source.sha)" = "$(cut -d' ' -f1 /dds/ram/card.sha)" ]
+if [ -e "$dst" ];then
+    backup=$(mktemp -d "$card/dds-backup.XXXXXXXX")
+    mv "$dst" "$backup/dds-kde.ext4"
+    sync
+fi
+mv "$tmp" "$dst"
+tmp=
+sync
+umount "$card"
+trap - EXIT

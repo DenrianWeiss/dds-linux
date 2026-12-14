@@ -1,0 +1,8 @@
+if [ -w /dev/kgsl-3d0 ] && [ -w /dev/dma_heap/system ] &&
+   LC_ALL=C timeout 7 /usr/local/bin/dds-gpu glxinfo -B 2>/dev/null | grep -q 'Accelerated: yes'; then
+    export LIBGL_ALWAYS_SOFTWARE=0
+    export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/dds-kgsl.json
+    export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink LIBGL_KOPPER_DRI2=true MESA_VK_WSI_DEBUG=sw
+else
+    export LIBGL_ALWAYS_SOFTWARE=1
+fi

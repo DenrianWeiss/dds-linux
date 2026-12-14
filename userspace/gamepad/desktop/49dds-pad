@@ -1,0 +1,6 @@
+# Factory RG DDS 484b:1101 reports an axis hat and digital L2/R2.
+if [ "$(cat /sys/class/input/js0/device/name 2>/dev/null)" = retrogame_joypad ] || [ -d /sys/devices/platform/soc/soc:singleadc_joypad ]; then
+    SDL_GAMECONTROLLERCONFIG="03009b4d4b4800000111000000010000,RG DDS,a:b0,b:b1,x:b3,y:b4,back:b10,guide:b12,misc1:b20,start:b11,leftstick:b13,rightstick:b14,leftshoulder:b6,rightshoulder:b7,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a3,righty:a4,lefttrigger:b8,righttrigger:b9,platform:Linux,${SDL_GAMECONTROLLERCONFIG:+
+$SDL_GAMECONTROLLERCONFIG}"
+    export SDL_GAMECONTROLLERCONFIG
+fi

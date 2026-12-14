@@ -1,0 +1,15 @@
+#!/bin/bash
+set -eu
+echo '启动后，桌面应用可通过 RG-DDS-Mic 使用内置麦克风。最长 60 分钟。'
+echo '按回车确认开启，或按 Ctrl+C 取消。'
+read -r
+sudo /usr/bin/bash -c '
+set -e
+trap "systemctl stop dds-mic.service" EXIT
+trap "exit 0" HUP TERM INT
+systemctl start dds-mic.service
+echo "麦克风已开启。按回车停止。"
+while systemctl is-active --quiet dds-mic.service; do
+    if read -r -t 2; then break; else test $? -gt 128 || break; fi
+done
+'

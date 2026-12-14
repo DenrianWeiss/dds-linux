@@ -1,0 +1,36 @@
+#!/bin/bash
+# Install a new file only. Do not partition, format or replace an existing system.
+set -euo pipefail
+dev=${1:?specify the SD partition}
+src=${2:?specify an ext4.zst image}
+sum=${3:?specify the SHA256 of the compressed image}
+gib=${4:-16}
+[[ $dev =~ ^/dev/(mmcblk[0-9]+)p[0-9]+$ ]] && [[ $(cat "/sys/block/${BASH_REMATCH[1]}/device/type") = SD ]] || exit 2
+[[ $gib =~ ^[0-9]+$ && $gib -ge 4 && $gib -le 128 ]]
+[[ $(blkid -p -o value -s TYPE "$dev") == exfat ]]
+if findmnt -n -S "$dev" >/dev/null; then echo 'Card already in use'; exit 3; fi
+[[ $sum =~ ^[a-f0-9]{64}$ && $(sha256sum "$src" |cut -d' ' -f1) == "$sum" ]]
+work=$(mktemp -d /run/dds-card.XXXXXXXX)
+trap 'if mountpoint -q "$work"; then sync -f "$work"; umount "$work"; fi; rmdir "$work"' EXIT
+opts=nosuid,nodev,noexec,umask=0077
+mount -t exfat -o ro,"$opts" "$dev" "$work"
+dst="$work/dds-kde.ext4"
+[[ ! -e "$dst" ]] || { echo 'Refusing to replace dds-kde.ext4'; exit 4; }
+(( $(df -B1 --output=avail "$work"|tail -1) > (gib+1)*1073741824 ))
+mount -t exfat -o remount,rw,"$opts" "$dev" "$work"
+img=$(mktemp "$work/dds-incomplete.XXXXXXXX")
+echo "Writing $img"
+zstd -dc "$src" >"$img"
+sync -f "$img"
+[[ $(blkid -p -o value -s TYPE "$img") = ext4 && $(blkid -p -o value -s LABEL "$img") = DDS_ROOT ]]
+[[ $(stat -c %s "$img") -lt $((gib*1073741824)) ]]
+# exFAT has no sparse files. Allocate the full extent before growing ext4.
+truncate -s "${gib}G" "$img"
+e2fsck -fp "$img" || [ "$?" = 1 ]
+resize2fs "$img"
+e2fsck -fn "$img"
+sync -f "$img"
+mv -nT "$img" "$dst"
+[[ ! -e "$img" ]]
+sync -f "$dst"
+echo "DDS installed $(stat -c %s "$dst") bytes, $dev"

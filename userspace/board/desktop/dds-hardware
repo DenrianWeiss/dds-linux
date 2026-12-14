@@ -1,0 +1,79 @@
+#!/bin/bash
+# Load the board drivers in groups so failures are identifiable in journalctl.
+set -u
+if grep -aq linux,dummy-virt /proc/device-tree/compatible; then
+    mkdir -p /run/dds
+    cat >/run/dds/xorg.conf <<'END'
+Section "Device"
+ Identifier "Test"
+ Driver "dummy"
+ VideoRam 16384
+EndSection
+Section "Monitor"
+ Identifier "Mock"
+ HorizSync 20-90
+ VertRefresh 40-90
+ Modeline "1200x720" 69.75 1200 1256 1376 1552 720 723 733 750 -hsync +vsync
+EndSection
+Section "Screen"
+ Identifier "TestScreen"
+ Device "Test"
+ Monitor "Mock"
+ DefaultDepth 24
+ SubSection "Display"
+  Depth 24
+  Modes "1200x720"
+  Virtual 1440 1600
+ EndSubSection
+EndSection
+END
+    mount --bind /run/dds/xorg.conf /etc/X11/xorg.conf.d/20-dds.conf
+    exit 0
+fi
+for m in pwm-qti-lpg gpio-pwm msm_gpi qcom-spmi-temp-alarm qcom-spmi-adc5-gen3 max31760_fan \
+    qcom-spmi-wled qpnp-lcdb-regulator qpnp-amoled-regulator leds-gpio \
+    panel_event_notifier msm_hw_fence msm_kgsl msm_drm msm_ext_display \
+    single_mcu_joy gt9xx gt9xx_secondary focaltech_ft5526 focaltech_ft5526_secondary \
+    focaltech_ft7411 focaltech_ft7411_secondary goodix_ts haptic leds-qpnp-vibrator-ldo qcom-hv-haptics \
+    qcom_q6v5_pas qrtr-smd frpc-adsprpc qcom_glink_smem qti_battery_charger \
+    msm_geni_serial pinctrl_lpi_dlkm lpass_cdc_tx_macro_dlkm lpass_cdc_va_macro_dlkm lpass_cdc_wsa2_macro_dlkm lpass_cdc_wsa_macro_dlkm stub_dlkm swr_dmic_dlkm swr_haptics_dlkm wcd9378_slave_dlkm wcd937x_slave_dlkm wcd938x_dlkm wcd938x_slave_dlkm wcd939x_slave_dlkm bt_fm_swr btfmcodec btsdio q6_dlkm adsp_loader_dlkm aw883xx_dlkm machine_dlkm \
+    pci-msm-drv cnss_utils cnss_prealloc cnss_nl cnss_plat_ipc_qmi_svc wlan_firmware_service btpower bluetooth hci_uart; do
+    modprobe "$m" || echo "DDS: check $m" >&2
+done
+if [[ $(cat /sys/devices/soc0/machine 2>/dev/null) == SG_CLIFFS7P ]]; then
+    modprobe leds-qti-tri-led || echo "DDS: status LEDs unavailable" >&2
+    modprobe smp2p_sleepstate || echo "DDS: ADSP sleep notifications unavailable" >&2
+    if modprobe memlat && modprobe bwmon; then
+        /usr/local/sbin/dds-bus || echo "DDS: check bandwidth scaling" >&2
+    fi
+fi
+/usr/local/sbin/dds-wlan || echo "DDS: check WLAN driver and firmware" >&2
+# Start only the vendor subsystems present on this device, using the same
+# sysfs boot triggers as vendor init. ADSP can renegotiate USB power.
+start_subsystem() {
+    local suffix=$1 trigger=$2 p fw
+    [ -w "$trigger" ] || return 0
+    for p in /sys/class/remoteproc/remoteproc*; do
+        [ -r "$p/name" ] || continue
+        [[ $(cat "$p/name") == *".remoteproc-$suffix" ]] || continue
+        [ "$(cat "$p/state")" = offline ] || continue
+        fw=$(cat "$p/firmware")
+        if [ -f "/lib/firmware/$fw" ]; then
+            echo 1 >"$trigger" || echo "DDS: $suffix boot request failed" >&2
+        fi
+    done
+}
+for dev in /dev/kgsl-3d0 /dev/dma_heap/system; do
+    if [ -c "$dev" ]; then chgrp render "$dev" && chmod 660 "$dev"; fi
+done
+systemctl --no-block start dds-pd.service dds-audiopd.service dds-sensors.service
+sleep .4
+start_subsystem adsp /sys/kernel/boot_adsp/boot
+if [ -d /sys/module/qca_cld3_qca6750 ]; then
+    start_subsystem wpss /sys/kernel/icnss/wpss_boot
+fi
+for i in {1..25}; do
+    [ -d /sys/class/power_supply/battery ] && [ -c /dev/dri/card0 ] && break
+    sleep .2
+done
+exit 0

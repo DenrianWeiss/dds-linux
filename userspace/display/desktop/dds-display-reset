@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+for panel in DSI-1 DSI-2; do
+    xrandr --current | grep -q "^$panel connected " || exit 1
+done
+trap '/usr/local/bin/dds-layout' EXIT
+xrandr --output DSI-2 --off
+sleep .4
+/usr/local/bin/dds-layout
+xrandr --output DSI-1 --off --output DSI-2 --primary --pos 0x0
+sleep .4
+/usr/local/bin/dds-layout
+trap - EXIT
+if command -v xrefresh >/dev/null; then xrefresh; fi

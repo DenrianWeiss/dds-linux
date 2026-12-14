@@ -1,0 +1,37 @@
+#!/bin/bash
+set -eu
+modprobe libcomposite || true
+mountpoint -q /sys/kernel/config || mount -t configfs configfs /sys/kernel/config
+cd /sys/kernel/config/usb_gadget
+if [ "$1" = stop ]; then
+    [ -d dds ] || exit 0
+    cd dds
+    echo '' >UDC
+    rm -f configs/c.1/acm.usb0
+    rmdir functions/acm.usb0 configs/c.1 strings/0x409
+    cd ..
+    rmdir dds
+    exit 0
+fi
+role=/sys/class/usb_role/a600000.ssusb-role-switch/role
+for i in {1..20}; do
+    if [ -f "$role" ] && [ "$(cat "$role")" = none ]; then
+        echo device >"$role" || true
+    fi
+    for p in /sys/class/udc/*; do
+        [ -d "$p" ] || continue
+        mkdir -p dds
+        cd dds
+        echo 0x1d6b >idVendor
+        echo 0x0104 >idProduct
+        mkdir -p strings/0x409 functions/acm.usb0 configs/c.1
+        echo DDS >strings/0x409/manufacturer
+        echo Debian-DDS >strings/0x409/product
+        echo DDSDEB >strings/0x409/serialnumber
+        ln -sfn "$PWD/functions/acm.usb0" configs/c.1/acm.usb0
+        echo "${p##*/}" >UDC
+        exit 0
+    done
+    sleep 1
+done
+exit 1

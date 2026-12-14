@@ -1,0 +1,115 @@
+#!/usr/bin/python3
+"""Move only the focused client between the two active internal displays."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import runpy
+import sys
+import time
+
+
+def inside(box, window):
+    x, y, w, h = window
+    left, top, width, height = box
+    return left <= x + w/2 < left+width and top <= y + h/2 < top+height
+
+
+def destination(boxes, window):
+    if len(boxes) != 2:
+        return None
+    targets = [boxes[1-i] for i, b in enumerate(boxes) if inside(b, window)]
+    return targets[0] if len(targets) == 1 else None
+
+
+def centered(box, window):
+    x, y, width, height = box
+    w, h = min(width, window[2]), min(height, window[3])
+    return x+(width-w)//2, y+(height-h)//2, w, h
+
+
+def panels():
+    layout = runpy.run_path('/usr/local/bin/dds-layout')
+    current = layout['run']('xrandr', '--current')
+    cfg = json.loads(Path('/etc/dds-layout.json').read_text())
+    planned = layout['plan'](layout['outputs'](current), cfg)
+    actual = layout['actual'](current, planned)
+    return [(x, y, w, h) for _, _, w, h, x, y in actual.values()]
+
+
+def main(expected):
+    import gi
+    gi.require_version('Gdk', '3.0')
+    gi.require_version('Gtk', '3.0')
+    gi.require_version('Wnck', '3.0')
+    from gi.repository import Gdk, Gtk, Wnck
+    screen = Wnck.Screen.get_default()
+    screen.force_update()
+    win = screen.get_active_window()
+    if not win or (expected and win.get_xid() != expected):
+        return 1
+    if win.get_window_type() != Wnck.WindowType.NORMAL or win.get_transient():
+        return 1
+    if win.get_class_group_name() in ('Dds-control', 'Onboard', 'Dds-pad-test'):
+        return 1
+    target = destination(panels(), win.get_geometry())
+    if not target:
+        return 1
+
+    def until(predicate):
+        for _ in range(40):
+            Gdk.flush()
+            while Gtk.events_pending():
+                Gtk.main_iteration_do(False)
+            screen.force_update()
+            if predicate():
+                return True
+            time.sleep(.015)
+        return False
+
+    full = win.is_fullscreen()
+    horiz, vert = win.is_maximized_horizontally(), win.is_maximized_vertically()
+    try:
+        if full:
+            win.set_fullscreen(False)
+            if not until(lambda: not win.is_fullscreen()):
+                return 1
+        if horiz or vert:
+            win.unmaximize()
+            if not until(lambda: not (win.is_maximized_horizontally() or win.is_maximized_vertically())):
+                return 1
+        if screen.get_active_window() != win:
+            return 1
+        flags = Wnck.WindowMoveResizeMask
+        # xfwm4 applies NORTHWEST requests relative to the decoration offset.
+        frame = win.get_geometry()
+        client = win.get_client_window_geometry()
+        x, y, width, height = centered(target, frame)
+        win.set_geometry(Wnck.WindowGravity.NORTHWEST,
+                         flags.X | flags.Y | flags.WIDTH | flags.HEIGHT,
+                         x-(client[0]-frame[0]), y-(client[1]-frame[1]), width, height)
+        if not until(lambda: inside(target, win.get_geometry())):
+            return 1
+    finally:
+        if horiz and vert:
+            win.maximize()
+        elif horiz:
+            win.maximize_horizontally()
+        elif vert:
+            win.maximize_vertically()
+        if horiz or vert:
+            until(lambda: (win.is_maximized_horizontally(), win.is_maximized_vertically()) == (horiz, vert))
+        if full:
+            win.set_fullscreen(True)
+            until(win.is_fullscreen)
+        Gdk.flush()
+    return int(not inside(target, win.get_geometry()))
+
+
+if __name__ == '__main__':
+    with open(Path(os.environ['XDG_RUNTIME_DIR'])/'dds-move.lock', 'a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit(1)
+        sys.exit(main(int(sys.argv[1], 0) if len(sys.argv) > 1 else None))

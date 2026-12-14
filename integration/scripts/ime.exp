@@ -1,0 +1,40 @@
+set timeout 150
+set login dds
+if {[file exists work/username]} {
+ set f [open work/username r]
+ set login [string trim [read $f]]
+ close $f
+}
+set f [open work/password r]
+set pw [string trim [read $f]]
+close $f
+set mode [lindex $argv 0]
+set env(TERM) dumb
+spawn bash scripts/qemu.sh $mode
+match_max 1048576
+expect {
+ "rg-dds login:" {send "$login\r"}
+ timeout {exit 1}
+ eof {exit 2}
+}
+expect {
+ "Password:" {}
+ timeout {exit 3}
+ eof {exit 4}
+}
+log_user 0
+send "$pw\r"
+expect {
+ -re {[$] $} {}
+ timeout {exit 3}
+ eof {exit 4}
+}
+log_user 1
+send "sleep 23; export DISPLAY=:0 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus GTK_IM_MODULE=fcitx XMODIFIERS=@im=fcitx; echo aW1wb3J0IGdpCmdpLnJlcXVpcmVfdmVyc2lvbignR3RrJywnMy4wJykKZnJvbSBnaS5yZXBvc2l0b3J5IGltcG9ydCBHdGssR0xpYgp3PUd0ay5XaW5kb3codGl0bGU9IkREUy1JTUUiKQplbnRyeT1HdGsuRW50cnkoKQp3LmFkZChlbnRyeSkKdy5zaG93X2FsbCgpCncucHJlc2VudCgpCmVudHJ5LmdyYWJfZm9jdXMoKQpkZWYgZmluaXNoKCk6CiBwcmludCgiSU5QVVQ9IitlbnRyeS5nZXRfdGV4dCgpLGZsdXNoPVRydWUpCiBHdGsubWFpbl9xdWl0KCkKR0xpYi50aW1lb3V0X2FkZCg3MDAwLGZpbmlzaCkKR3RrLm1haW4oKQo= | base64 -d | python3 & sleep 2; xdotool getactivewindow getwindowname; fcitx5-remote -o; sleep 1; fcitx5-remote -n; xdotool type --delay 150 nihao; sleep 1; xdotool key space; sleep 4; echo DONE-TEST\r"
+expect {
+ -exact "\r\nDONE-TEST" {}
+ timeout {exit 5}
+ eof {exit 6}
+}
+if {[string first "INPUT=你好" $expect_out(buffer)]<0} {exit 7}
+close

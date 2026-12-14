@@ -1,0 +1,13 @@
+[Unit]
+Description=RG DDS board-button pin configuration
+After=dds-hardware.service
+Before=dds-backlight.service display-manager.service
+ConditionPathExists=/sys/bus/platform/drivers/gpio-keys/soc:gpio_key/of_node/f11/gpios
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/dds-key-init
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

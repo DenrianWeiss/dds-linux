@@ -1,0 +1,26 @@
+[Unit]
+Description=RG DDS stereo speaker DSP bridge
+After=dds-hardware.service dds-pd.service
+Before=display-manager.service
+ConditionPathExists=/dev/aud_pasthru_adsp
+
+[Service]
+Group=audio
+RuntimeDirectory=dds-sound
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=restart
+LimitRTPRIO=12
+ExecStartPre=/bin/sh -ec 'test -p /run/dds-sound/speaker || /usr/bin/mkfifo -m660 /run/dds-sound/speaker'
+ExecStart=/usr/local/sbin/dds-speaker
+Restart=on-failure
+RestartSec=2
+BindReadOnlyPaths=/proc:/opt/dds-agm/proc
+BindPaths=/sys/kernel/snd_card/card_state:/opt/dds-agm/sys/kernel/snd_card/card_state
+BindPaths=/dev/snd:/opt/dds-agm/dev/snd /dev/dma_heap:/opt/dds-agm/dev/dma_heap
+BindPaths=/dev/aud_pasthru_adsp:/opt/dds-agm/dev/aud_pasthru_adsp /dev/msm_audio_ion:/opt/dds-agm/dev/msm_audio_ion /dev/msm_audio_ion_cma:/opt/dds-agm/dev/msm_audio_ion_cma
+BindPaths=/dev/null:/opt/dds-agm/dev/null /dev/urandom:/opt/dds-agm/dev/urandom /dev/zero:/opt/dds-agm/dev/zero
+NoNewPrivileges=true
+ProtectHome=true
+CapabilityBoundingSet=CAP_SYS_CHROOT
+[Install]
+WantedBy=multi-user.target

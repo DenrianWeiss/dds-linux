@@ -1,0 +1,18 @@
+[Unit]
+Description=Prime DDS DSP playback with silence
+After=pipewire.service wireplumber.service
+StartLimitIntervalSec=90
+StartLimitBurst=4
+PartOf=pipewire.service
+ConditionPathExists=/run/dds-sound/speaker
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/bin/dds_audio.py --prime
+RemainAfterExit=yes
+TimeoutStartSec=15
+Restart=on-failure
+RestartSec=4
+
+[Install]
+WantedBy=pipewire.service

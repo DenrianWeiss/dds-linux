@@ -1,0 +1,138 @@
+#!/usr/bin/python3
+"""Blank both panel backlights without suspending the DSI controllers."""
+import fcntl
+import os
+import selectors
+import signal
+import struct
+from pathlib import Path
+
+event = struct.Struct('@llHHi')
+
+
+def lid_closed(device):
+    # EVIOCGSW(8), SW_LID. Query the live switch even for queued events.
+    return bool(fcntl.ioctl(device, 0x8008451b, bytes(8))[0] & 1)
+
+
+class Panels:
+    def __init__(self, paths):
+        self.paths = tuple(paths)
+        self.saved = {}
+
+    def blank(self):
+        for path in self.paths:
+            if path not in self.saved:
+                self.saved[path] = path.read_text()
+                path.write_text('0\n')
+
+    def restore(self):
+        errors = []
+        for path, level in list(self.saved.items()):
+            try:
+                path.write_text(level)
+                del self.saved[path]
+            except OSError as exc:
+                errors.append(exc)
+        if errors:
+            raise errors[0]
+
+    def update(self, closed, power=False):
+        if closed or (power and not self.saved):
+            self.blank()
+        else:
+            self.restore()
+
+
+def pad_busy():
+    nodes = set()
+    for path in Path('/sys/class/input').glob('input*'):
+        if (path/'name').read_text().strip() == 'retrogame_joypad':
+            nodes.update('/dev/input/'+p.name for p in path.iterdir()
+                         if p.name.startswith(('js', 'event')))
+    if not nodes:
+        return True
+    # Only compare device paths. Never consume or grab game input.
+    for proc in Path('/proc').glob('[0-9]*'):
+        try:
+            for fd in (proc/'fd').iterdir():
+                try:
+                    if os.readlink(fd) in nodes:
+                        return True
+                except FileNotFoundError:
+                    continue
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    return False
+
+
+class Pad:
+    def __init__(self, control, marker):
+        self.control = control
+        self.marker = marker
+
+    def update(self, closed):
+        try:
+            if closed:
+                if self.marker.exists() or not self.control.exists():
+                    return
+                if self.control.read_text().strip() != '1' or pad_busy():
+                    return
+                self.marker.touch(mode=0o600)
+                self.control.write_text('0\n')
+                print('Lid closed, paused idle gamepad', flush=True)
+            elif self.marker.exists():
+                self.control.write_text('1\n')
+                if self.control.read_text().strip() != '1':
+                    raise OSError('gamepad still disabled')
+                self.marker.unlink()
+                print('Gamepad resumed', flush=True)
+        except OSError as exc:
+            print('Gamepad power control:', exc, flush=True)
+            if not closed:
+                raise
+
+
+def main():
+    poll = selectors.DefaultSelector()
+    inputs = {}
+    for p in Path('/sys/class/input').glob('event*'):
+        name = (p/'device/name').read_text().strip()
+        if name in ('pmic_pwrkey', 'gpio-keys'):
+            inputs[name] = open('/dev/input/'+p.name, 'rb', buffering=0)
+            poll.register(inputs[name], selectors.EVENT_READ, name)
+    if len(inputs) != 2:
+        raise RuntimeError('Waiting for power and lid switches')
+    lid = inputs['gpio-keys']
+    panels = Panels(Path(f'/sys/class/backlight/panel{i}-backlight/brightness') for i in (0, 1))
+
+    pad = Pad(Path('/sys/devices/platform/soc/soc:singleadc_joypad/enable'),
+              Path('/run/dds-lid-paused-pad'))
+
+    def apply(power=False):
+        closed = lid_closed(lid)
+        panels.update(closed, power)
+        pad.update(closed)
+
+    def stop(*_):
+        raise SystemExit
+
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        apply()
+        while True:
+            for key, _ in poll.select():
+                _, _, kind, code, value = event.unpack(key.fileobj.read(event.size))
+                power = key.data == 'pmic_pwrkey' and (kind, code, value) == (1, 116, 1)
+                switch = key.fileobj is lid and (kind, code) in ((5, 0), (0, 3))
+                if power or switch:
+                    apply(power)
+    finally:
+        try:
+            panels.restore()
+        finally:
+            pad.update(False)
+
+
+if __name__ == '__main__':
+    main()

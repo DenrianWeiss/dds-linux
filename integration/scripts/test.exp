@@ -1,0 +1,45 @@
+set timeout 240
+set login dds
+if {[file exists work/username]} {
+ set f [open work/username r]
+ set login [string trim [read $f]]
+ close $f
+}
+set f [open work/password r]
+set pw [string trim [read $f]]
+close $f
+set mode [lindex $argv 0]
+set env(TERM) dumb
+spawn bash scripts/qemu.sh $mode
+match_max 1048576
+expect {
+ "rg-dds login:" {send "$login\r"}
+ timeout {exit 1}
+ eof {exit 2}
+}
+expect {
+ "Password:" {}
+ timeout {exit 3}
+ eof {exit 4}
+}
+log_user 0
+send "$pw\r"
+expect {
+ -re {[$] $} {}
+ timeout {exit 3}
+ eof {exit 4}
+}
+log_user 1
+set delay [expr {$mode eq "k" ? 70 : 27}]
+send "sleep $delay; export DISPLAY=:0; unset HISTFILE; systemctl --failed --no-pager; ps -eo comm | grep -E 'plasmashell|fcitx|Xorg|kwin_x11|lightdm'; xrandr --current | grep connected; export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; fcitx5-remote -n; fcitx5-remote -s pinyin; fcitx5-remote -n; cat ~/.xsession-errors | tail -12; grep -E '^(CONFIG_KEXEC|CONFIG_VT=)' /boot/kernel.config; echo DONE-TEST\r"
+expect {
+ -exact "\r\nDONE-TEST" {}
+ timeout {exit 5}
+ eof {exit 6}
+}
+foreach token {Xorg plasmashell fcitx5 kwin_x11 1200x720+0+0 960x720+120+720 CONFIG_KEXEC_FILE=y} {
+ if {[string first $token $expect_out(buffer)]<0} {puts "Missing $token"; exit 7}
+}
+send "exit\r"
+close
+exit 0

@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+case "${1:-}" in
+    up) change=5%+ ;;
+    down) change=5%- ;;
+    *) exit 2 ;;
+esac
+wpctl set-volume --limit 1.0 @DEFAULT_AUDIO_SINK@ "$change"

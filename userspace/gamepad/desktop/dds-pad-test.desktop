@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=RG DDS Gamepad Test
+Name[zh_CN]=手柄测试
+Exec=/usr/local/bin/dds-pad-test
+Icon=input-gaming
+Categories=Game;Utility;

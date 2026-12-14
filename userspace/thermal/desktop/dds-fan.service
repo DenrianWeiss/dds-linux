@@ -1,0 +1,13 @@
+[Unit]
+Description=RG DDS thermal fan control
+After=dds-hardware.service
+ConditionPathExists=/sys/class/gpio_pwm/duty
+
+[Service]
+ExecStart=/usr/local/sbin/dds-fan
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

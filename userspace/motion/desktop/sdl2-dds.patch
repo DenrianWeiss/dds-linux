@@ -1,0 +1,56 @@
+--- a/src/joystick/linux/SDL_sysjoystick.c
++++ b/src/joystick/linux/SDL_sysjoystick.c
+@@ -1571,6 +1571,24 @@
+     return 0;
+ }
+ 
++/* RG DDS local modification. The built-in and uinput nodes lack EVIOCGUNIQ.
++ * Match only the explicitly launched game IMU and the selected DDS pad. */
++static SDL_bool DDS_MotionDevice(int fd, SDL_bool sensor)
++{
++    struct input_id id;
++    char name[96] = { 0 };
++    if (ioctl(fd, EVIOCGID, &id) < 0 || ioctl(fd, EVIOCGNAME(sizeof(name)-1), name) < 0 ||
++        id.vendor != 0x484b) {
++        return SDL_FALSE;
++    }
++    if (sensor) {
++        return id.bustype == BUS_VIRTUAL && id.product == 0x0dd6 &&
++               SDL_strcmp(name, "RG DDS SC7U22 Game") == 0;
++    }
++    return (id.bustype == BUS_USB && id.product == 0x1101 && SDL_strcmp(name, "retrogame_joypad") == 0) ||
++           (id.bustype == BUS_VIRTUAL && id.product == 0x0dd5 && SDL_strcmp(name, "RG DDS Rumble") == 0);
++}
++
+ static SDL_sensorlist_item *GetSensor(SDL_joylist_item *item)
+ {
+     SDL_sensorlist_item *item_sensor;
+@@ -1588,7 +1606,28 @@
+     if (fd_item < 0) {
+         return NULL;
+     }
++    if (DDS_MotionDevice(fd_item, SDL_FALSE)) {
++        close(fd_item);
++        for (item_sensor = SDL_sensorlist; item_sensor; item_sensor = item_sensor->next) {
++            int fd;
++            SDL_bool match;
++            if (item_sensor->hwdata) {
++                continue;
++            }
++            fd = open(item_sensor->path, O_RDONLY | O_CLOEXEC, 0);
++            if (fd < 0) {
++                continue;
++            }
++            match = DDS_MotionDevice(fd, SDL_TRUE);
++            close(fd);
++            if (match) {
++                return item_sensor;
++            }
++        }
++        return NULL;
++    }
+     if (ioctl(fd_item, EVIOCGUNIQ(sizeof(uniq_item) - 1), &uniq_item) < 0) {
++        close(fd_item);
+         return NULL;
+     }
+     close(fd_item);

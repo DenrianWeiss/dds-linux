@@ -1,0 +1,19 @@
+#!/bin/sh
+# Keep the private ABI and the vendor decoder limited to one local file.
+set -eu
+if [ "$#" != 1 ] || [ ! -f "$1" ]; then
+    echo "用法：dds-video 本地视频文件" >&2
+    exit 2
+fi
+file=$(realpath -- "$1")
+lib=/opt/dds-video
+format=$(ffprobe -v error -protocol_whitelist file -select_streams v:0 \
+    -show_entries stream=codec_name,pix_fmt -of csv=p=0 "$file" 2>/dev/null || true)
+case "$format" in
+    h264,yuv420p|hevc,yuv420p)
+        if [ -r "$lib/libavcodec.so.61" ] && [ -w /dev/video32 ] && [ -w /dev/dma_heap/system ]; then
+            LD_LIBRARY_PATH="$lib" mpv --no-config --hwdec=no --vd="${format%,*}_v4l2m2m" \
+                --vo=gpu,x11 --profile=fast --msg-level=ffmpeg/video=v --no-ytdl -- "$file" && exit 0
+        fi ;;
+esac
+exec mpv --vo=gpu,x11 --profile=fast -- "$file"

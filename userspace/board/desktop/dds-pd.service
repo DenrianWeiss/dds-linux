@@ -1,0 +1,17 @@
+[Unit]
+Description=RG DDS Qualcomm DSP service registry
+After=local-fs.target
+ConditionPathExists=/opt/dds-audio/vendor/bin/pd-mapper
+
+[Service]
+RootDirectory=/opt/dds-audio
+Environment=LD_LIBRARY_PATH=/vendor/lib64:/system/lib64
+BindReadOnlyPaths=/usr/lib/firmware:/vendor/firmware_mnt/image /proc:/proc /sys:/sys
+BindPaths=/dev/null /dev/urandom
+ExecStart=/vendor/bin/pd-mapper
+NoNewPrivileges=true
+DynamicUser=yes
+CapabilityBoundingSet=
+ProtectHome=true
+Restart=on-failure
+RestartSec=5

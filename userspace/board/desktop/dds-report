@@ -1,0 +1,22 @@
+#!/bin/bash
+# Local diagnostics only. Exclude serial numbers, cmdline and network addresses.
+echo '--- kernel ---'
+uname -r
+echo '--- displays ---'
+for i in /sys/class/drm/card*-*/status; do
+    [ -r "$i" ] || continue
+    echo "${i%/*} $(cat "$i")"
+    head -5 "${i%/*}/modes"
+done
+echo '--- input ---'
+grep -E '^(N|P|H):' /proc/bus/input/devices
+echo '--- USB ---'
+for f in /sys/class/udc/*/state; do [ ! -r "$f" ] || echo "$f $(cat "$f")"; done
+echo '--- power, temperatures and audio ---'
+for f in /sys/class/power_supply/*/{status,capacity} /sys/class/thermal/thermal_zone*/{type,temp}; do
+    [ ! -r "$f" ] || echo "$f $(cat "$f")"
+done
+cat /proc/asound/cards
+echo '--- drivers ---'
+lsmod | grep -E 'drm|sdhci|qca|cnss|wlan|btpower|joy|focal|goodix|battery|charger|fan|dlkm|dwc3|q6|glink'
+systemctl --no-pager --failed

@@ -1,0 +1,15 @@
+[Unit]
+Description=RG DDS gamepad ten-contact input
+Requires=dds-touch.socket
+After=systemd-logind.service
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/dds-touch
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+DevicePolicy=closed
+DeviceAllow=/dev/uinput rw

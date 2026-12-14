@@ -1,0 +1,86 @@
+#!/usr/bin/python3
+"""RG DDS SG_CLIFFS7P profiles based on vendor init.qcom.gpu_cpu_mode.sh."""
+from pathlib import Path
+import fcntl, os, sys, time
+
+CPU=Path('/sys/devices/system/cpu/cpufreq')
+GPU=Path('/sys/class/kgsl/kgsl-3d0')
+DDR=Path('/sys/devices/system/cpu/bus_dcvs/DDR')
+MEM=DDR/'soc:qcom,memlat:ddr:gold/min_freq'
+BOOST=Path('/proc/sys/walt/sched_boost')
+STATE=Path('/run/dds-profile')
+POLICIES=(0,3,7)
+# CPU floors in kHz, KGSL slowest allowed level, DDR gold floor in kHz.
+PROFILES={
+    'dynamic':((364800,480000,480000),8,547000),
+    'balanced':((1017600,1497600,1651200),6,768000),
+    'performance':((1228800,1497600,1651200),3,768000),
+    'turbo':((1708800,2611200,2803200),1,2092000),
+}
+
+def read(path):
+    return path.read_text().strip()
+
+def write(path,val):
+    path.write_text(str(val)+'\n')
+    # cpufreq QoS updates are applied by a workqueue after sysfs returns.
+    for _ in range(40):
+        if read(path)==str(val): return
+        time.sleep(.01)
+    raise RuntimeError(f'{path} rejected {val}, read {read(path)}')
+
+def settings(mode):
+    floors,level,ddr=PROFILES[mode]
+    changes=[]
+    for idx,floor,cores in zip(POLICIES,floors,('0 1 2','3 4 5 6','7')):
+        p=CPU/f'policy{idx}'
+        if read(p/'related_cpus')!=cores or read(p/'scaling_driver')!='qcom-cpufreq-hw':
+            raise RuntimeError('unexpected CPU topology')
+        if 'walt' not in read(p/'scaling_available_governors').split():
+            raise RuntimeError('WALT unavailable')
+        if str(floor) not in read(p/'scaling_available_frequencies').split():
+            raise RuntimeError('unknown frequency')
+        if floor>int(read(p/'scaling_max_freq')):
+            raise RuntimeError('CPU capped below requested floor')
+        changes.extend([(p/'scaling_governor','walt'),(p/'scaling_min_freq',floor)])
+    if read(GPU/'num_pwrlevels')!='9' or int(read(GPU/'max_pwrlevel'))>level:
+        raise RuntimeError('unexpected GPU limits')
+    changes.append((GPU/'min_pwrlevel',level))
+    if MEM.exists():
+        if str(ddr) not in read(DDR/'available_frequencies').split():
+            raise RuntimeError('unknown DDR floor')
+        changes.append((MEM,ddr))
+    if BOOST.exists() and read(BOOST)=='1':
+        changes.append((BOOST,0))
+    return changes
+
+def apply(mode):
+    changes=settings(mode)
+    old=[]
+    try:
+        for path,val in changes:
+            before=read(path)
+            if before!=str(val):
+                old.append((path,before))
+                write(path,val)
+        tmp=STATE/'.mode'
+        tmp.write_text(mode+'\n')
+        os.replace(tmp,STATE/'mode')
+    except Exception:
+        for path,before in reversed(old):
+            try: write(path,before)
+            except (RuntimeError,OSError) as error: print('rollback:',error,file=sys.stderr)
+        raise
+    print('DDS profile',mode,'DDR floor applied' if MEM.exists() else 'DDR unchanged')
+
+def main():
+    if len(sys.argv)!=2 or sys.argv[1] not in PROFILES:
+        raise SystemExit('usage: dds-profile '+ '|'.join(PROFILES))
+    if read(Path('/sys/devices/soc0/machine'))!='SG_CLIFFS7P':
+        raise SystemExit('Unsupported board')
+    STATE.mkdir(mode=0o755,exist_ok=True)
+    with (STATE/'lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        apply(sys.argv[1])
+
+if __name__=='__main__': main()

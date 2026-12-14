@@ -1,0 +1,10 @@
+// Only the active local handheld session can request one of these exact modes.
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        subject.local && subject.active && subject.user == "dds" &&
+        action.lookup("verb") == "start" &&
+        ["dds-profile@dynamic.service", "dds-profile@balanced.service",
+         "dds-profile@performance.service", "dds-profile@turbo.service"]
+            .indexOf(action.lookup("unit")) !== -1)
+        return polkit.Result.YES;
+});

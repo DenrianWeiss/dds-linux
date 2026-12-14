@@ -1,0 +1,112 @@
+#!/usr/bin/python3
+"""Map only the DDS gpio-keys device while the local KDE session is running."""
+import fcntl
+import os
+from pathlib import Path
+import signal
+import sys
+import struct
+import subprocess
+from time import sleep
+
+KEYS={2:(158,202),3:(68,149),4:(87,148)}
+def readkey(fd,index):
+    return struct.unpack('II',fcntl.ioctl(fd,0x80084504,struct.pack('II',index,0)))[1]
+
+def assign(fd,index,value):
+    fcntl.ioctl(fd,0x40084504,struct.pack('II',index,value))
+    if readkey(fd,index)!=value:
+        raise RuntimeError('gpio-keys readback mismatch')
+
+def which(code,duration,app=""):
+    if code==202 and duration<.65:
+        if "Dds-control" in app:
+            return ["/usr/local/bin/dds-control"]
+    if code==202:
+        return ['xdotool','key','super+d' if duration>=.65 else 'XF86Back']
+    if code==149:
+        return ['krunner']
+    if code==148 and duration>=.65:
+        return ['/usr/local/bin/dds-move']
+    if code==148:
+        return ['/usr/local/bin/dds-keyboard']
+
+def command(*args):
+    return subprocess.check_output(args,text=True,timeout=2,stderr=subprocess.DEVNULL).strip()
+
+def focused_app(with_id=False):
+    try:
+        session=command('loginctl','show-seat','seat0','-p','ActiveSession','--value')
+        props=command('loginctl','show-session',session,'-p','Active','-p','LockedHint','-p','User').splitlines()
+        if not {'Active=yes','LockedHint=no',f'User={os.getuid()}'}.issubset(props):
+            return None
+        # KDE may leave no focused client after the panel closes.
+        active=command('xprop','-root','_NET_ACTIVE_WINDOW')
+        wid=active.partition('#')[2].split(',')[0].strip()
+        if not wid or wid=='0x0':
+            return ("",wid) if with_id else ""
+        app=command('xprop','-id',wid,'WM_CLASS')
+        return None if 'Dds-pad-test' in app else ((app,wid) if with_id else app)
+    except (OSError,subprocess.SubprocessError):
+        return None
+
+def allowed():
+    return focused_app() is not None
+
+def device():
+    for _ in range(20):
+        for d in Path('/sys/class/input').glob('event*'):
+            if (d/'device/name').read_text().strip()!='gpio-keys':
+                continue
+            if (d/'device/device').resolve().name!='soc:gpio_key':
+                continue
+            try:
+                return os.open('/dev/input/'+d.name,os.O_RDWR)
+            except PermissionError:
+                pass
+        sleep(.5)
+    raise RuntimeError('DDS board keys unavailable')
+
+def main():
+    fd=device()
+    fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    if any(readkey(fd,i) not in pair for i,pair in KEYS.items()):
+        raise RuntimeError('unexpected GPIO key map')
+    def stop(*_):
+        raise SystemExit
+    signal.signal(signal.SIGTERM,stop)
+    signal.signal(signal.SIGHUP,stop)
+    pressed={}
+    pending=[]
+    try:
+        for i,(_,new) in KEYS.items():
+            assign(fd,i,new)
+        while True:
+            sec,usec,t,k,v=struct.unpack('<qqHHi',os.read(fd,24))
+            if t!=1 or k not in (202,149,148):
+                continue
+            stamp=sec+usec/1e6
+            if v==1:
+                pressed[k]=stamp
+            elif v==0 and k in pressed:
+                duration=stamp-pressed.pop(k)
+                focus=focused_app(with_id=True)
+                if focus is not None:
+                    app,wid=focus
+                    args=which(k,duration,app)
+                    if args[0]=='/usr/local/bin/dds-move':
+                        if not wid or wid=='0x0': continue
+                        args.append(wid)
+                    pending[:]=[proc for proc in pending if proc.poll() is None]
+                    try:
+                        pending.append(subprocess.Popen(args))
+                    except OSError as err:
+                        print(err,file=sys.stderr)
+    finally:
+        for i,(old,new) in KEYS.items():
+            if readkey(fd,i)==new:
+                assign(fd,i,old)
+        os.close(fd)
+
+if __name__=='__main__':
+    main()

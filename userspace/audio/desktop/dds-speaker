@@ -1,0 +1,95 @@
+#!/usr/bin/python3
+"""Feed 48 kHz stereo PCM from PipeWire to the factory audio graph."""
+from pathlib import Path
+import fcntl
+import os, select, struct, subprocess, time, signal, stat
+
+root='/opt/dds-agm'
+fifo='/run/dds-sound/speaker'
+if not os.path.exists(fifo):
+    os.mkfifo(fifo,0o660)
+if not stat.S_ISFIFO(os.lstat(fifo).st_mode):
+    raise RuntimeError('expected PCM FIFO')
+os.chmod(fifo,0o660)
+fd=os.open(fifo,os.O_RDWR|os.O_NONBLOCK|os.O_NOFOLLOW)
+header=struct.pack('<4sI4s4sIHHIIHH4sI',b'RIFF',0x7ffffffc,b'WAVE',b'fmt ',16,1,2,48000,192000,4,16,b'data',0x7fffffd8)
+def enter():
+    os.chroot(root)
+    os.chdir('/')
+def jack_device():
+    for name in Path('/sys/class/input').glob('event*/device/name'):
+        if name.read_text().strip().endswith(' Headset Jack'):
+            return os.open('/dev/input/'+name.parents[1].name,os.O_RDONLY|os.O_NONBLOCK)
+    return None
+
+def inserted(jack):
+    # EVIOCGSW(8), SW_HEADPHONE_INSERT and SW_LINEOUT_INSERT.
+    switches=int.from_bytes(fcntl.ioctl(jack,0x8008451b,bytes(8)),'little')
+    return bool(switches & (1<<2 | 1<<6))
+
+# mirror sku_cliffs/mixer_paths_cliffs_mtp_wcd9395.xml, path headphones
+hp_controls=[
+    ('RX_MACRO RX0 MUX','AIF1_PB'),('RX_MACRO RX1 MUX','AIF1_PB'),
+    ('RX INT0_1 MIX1 INP0','RX0'),('RX INT1_1 MIX1 INP0','RX1'),
+    ('RX INT0 DEM MUX','CLSH_DSM_OUT'),('RX INT1 DEM MUX','CLSH_DSM_OUT'),
+    ('HPHL Compander','1'),('HPHR Compander','1'),
+    ('HPHL_RDAC Switch','1'),('HPHR_RDAC Switch','1')]
+def route(enable):
+    controls=hp_controls if enable else reversed(hp_controls)
+    for name,value in controls:
+        subprocess.run(['/usr/bin/amixer','-q','-c','0','cset','name='+name,
+                        value if enable else '0'],check=enable)
+
+def start(headphones):
+    interface,key=('CODEC_DMA-LPAIF_RXTX-RX-0','0xA2000002') if headphones else ('MI2S-LPAIF-RX-SECONDARY','0xA2000001')
+    print('Playback',interface,flush=True)
+    player=subprocess.Popen(['/vendor/bin/agmplay','/proc/self/fd/0','-D','100','-d','100',
+        '-i',interface,'-dkv',key,'-dppkv','0xAC000002','-skv','0xA100000E'],
+        stdin=subprocess.PIPE,bufsize=0,preexec_fn=enter,env={
+        'LD_LIBRARY_PATH':'/vendor/lib64:/system/lib64','LD_PRELOAD':'/vendor/lib64/agm-init.so'})
+    player.stdin.write(header)
+    return player
+def stop(player):
+    player.stdin.close()
+    try: player.wait(1)
+    except subprocess.TimeoutExpired:
+        player.kill()
+        player.wait()
+def end(*args):
+    raise SystemExit
+signal.signal(signal.SIGTERM,end)
+player=None
+last=0
+for _ in range(80):
+    jack=jack_device()
+    if jack is not None: break
+    time.sleep(.25)
+if jack is None: raise RuntimeError('waiting for sound card jack')
+hp=inserted(jack)
+try:
+    if hp: route(True)
+    while True:
+        ready=select.select([fd,jack],[],[],.1)[0]
+        if jack in ready:
+            os.read(jack,4096)
+            new=inserted(jack)
+            if new!=hp:
+                if player:
+                    stop(player)
+                    player=None
+                hp=new
+                print('Headphones connected' if hp else 'Headphones disconnected',flush=True)
+                route(hp)
+        if fd in ready:
+            data=os.read(fd,8192)
+            if data.strip(b'\0'):
+                last=time.monotonic()
+                if player is None: player=start(hp)
+            if player:
+                player.stdin.write(data)
+        if player and time.monotonic()-last>1.5:
+            stop(player)
+            player=None
+finally:
+    if player: stop(player)
+    if hp: route(False)

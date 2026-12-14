@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=RG DDS volume keys
+Exec=/usr/local/bin/dds-hotkeys
+OnlyShowIn=XFCE;
+NoDisplay=true

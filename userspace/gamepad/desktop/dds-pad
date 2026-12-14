@@ -1,0 +1,61 @@
+#!/usr/bin/python3
+"""RG DDS MCU controls. Calibration is local to the running driver."""
+import argparse
+from pathlib import Path
+import json
+
+BASE=Path('/sys/devices/platform/soc/soc:singleadc_joypad')
+CONFIG=Path('/etc/dds-pad.json')
+# Vendor ControlCenter initData reads pairs clockwise starting at UP.
+AXES=('yuu','yud','xrr','xrl','ydd','ydu','xll','xlr')
+
+def calibration(data):
+    result=[]
+    for name,values in data.items():
+        side={'RightJoystick':'r','LeftJoystick':'l'}[name]
+        if len(values)!=8 or any(type(v)!=int for v in values):
+            raise ValueError(name)
+        for i,(end,center) in enumerate(zip(values[::2],values[1::2])):
+            if not (10000<=center<=22000 and 0<=end<=32768 and
+                    (center-end if i in (0,3) else end-center)>6000):
+                raise ValueError('invalid range for '+name)
+        result.extend(('jokstick_cal_'+side+k,v) for k,v in zip(AXES,values))
+        result.append(('jokstick_cal_switch_'+side,1))
+    return result
+
+def write(key,value):
+    (BASE/key).write_text(str(value)+'\n')
+
+def apply(data):
+    changes=calibration(data)
+    original={k:int((BASE/k).read_text()) for k,_ in changes}
+    try:
+        for key,val in changes:
+            write(key,val)
+            if int((BASE/key).read_text())!=val:
+                raise RuntimeError('readback mismatch: '+key)
+    except Exception:
+        for key in reversed(original):
+            write(key,original[key])
+        raise
+    print('Applied and read back:',', '.join(data))
+
+def main():
+    p=argparse.ArgumentParser()
+    p.add_argument('action',choices=['calibrate','status','start'])
+    a=p.parse_args()
+    if a.action=='status':
+        for node in ('enable','jokstick_cal_switch_l','jokstick_cal_switch_r','adc_lx','adc_ly','adc_rx','adc_ry','adc_z','adc_rz'):
+            print(node,(BASE/node).read_text().strip())
+        return
+    try:
+        if CONFIG.exists():
+            apply(json.loads(CONFIG.read_text()))
+    finally:
+        if a.action=='start':
+            write('enable',1)
+            if int((BASE/'enable').read_text())!=1:
+                raise RuntimeError('joystick polling disabled')
+
+if __name__=='__main__':
+    main()

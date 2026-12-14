@@ -1,0 +1,13 @@
+[Unit]
+Description=RG DDS USB charging indicator
+After=dds-hardware.service
+ConditionPathExists=/sys/class/leds/blue/brightness
+
+[Service]
+ExecStart=/usr/local/sbin/dds-charge
+NoNewPrivileges=true
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

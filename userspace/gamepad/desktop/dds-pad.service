@@ -1,0 +1,13 @@
+[Unit]
+Description=RG DDS factory joystick calibration
+After=dds-hardware.service
+Before=display-manager.service
+ConditionPathExists=/sys/devices/platform/soc/soc:singleadc_joypad/enable
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/dds-pad start
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

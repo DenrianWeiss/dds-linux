@@ -1,0 +1,44 @@
+#!/usr/bin/python3
+"""Resolve a single QCA driver from live platform devices, not the build product."""
+from pathlib import Path
+import sys,subprocess
+
+MODULES = {
+    'qcom,cnss-kiwi': 'qca_cld3_kiwi_v2',
+    'qcom,cnss-peach': 'qca_cld3_peach',
+    'qcom,wcn6750': 'qca_cld3_qca6750',
+}
+
+def resolve(devices, override=None):
+    if override:
+        if override in MODULES.values(): return override
+        if override=='off': return None
+        raise ValueError('unknown /etc/dds-wlan value')
+    matches=set()
+    for node in devices:
+        try:
+            if (node/'status').exists() and (node/'status').read_bytes().strip(b'\0') not in (b'ok',b'okay'):
+                continue
+            for item in (node/'compatible').read_bytes().split(b'\0'):
+                name=item.decode('ascii','replace')
+                if name in MODULES: matches.add(MODULES[name])
+        except OSError:
+            continue
+    if len(matches)>1:
+        raise ValueError('ambiguous WLAN variants, use /etc/dds-wlan')
+    return next(iter(matches),None)
+
+if __name__=='__main__':
+    config=Path('/etc/dds-wlan')
+    try:
+        selected=resolve(Path('/sys/bus/platform/devices').glob('*/of_node'),
+                         config.read_text().strip() if config.is_file() else None)
+    except ValueError as e:
+        sys.exit(str(e))
+    if selected:
+        bus='icnss2' if selected=='qca_cld3_qca6750' else 'cnss2'
+        print('DDS WLAN:',bus,selected,flush=True)
+        subprocess.run(['modprobe',bus],check=True)
+        subprocess.run(['modprobe',selected],check=True)
+    else:
+        print('DDS WLAN: no unambiguous enabled variant')

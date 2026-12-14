@@ -1,0 +1,28 @@
+#!/usr/bin/python3
+"""Explain the X11 sharing boundary before opening the receiver picker."""
+import os
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk
+
+dialog = Gtk.MessageDialog(message_type=Gtk.MessageType.INFO,
+                           text="无线投屏会共享整个桌面")
+dialog.set_title("RG DDS · 无线投屏")
+dialog.format_secondary_text(
+    "连接后，上屏、下屏、扩展屏和通知都可能被看到，系统声音也可能被听到。\n"
+    "请先关闭隐私内容，开启 Wi-Fi，再选择可信的 Miracast 接收器。\n"
+    "结束时请在投屏窗口断开连接。熄屏或合盖不会停止投屏。")
+dialog.set_keep_above(True)
+dialog.add_button("取消", Gtk.ResponseType.CANCEL)
+dialog.add_button("查找接收器", Gtk.ResponseType.OK)
+dialog.set_default_response(Gtk.ResponseType.CANCEL)
+dialog.show_all()
+display = Gdk.Display.get_default()
+rect = max((display.get_monitor(i).get_geometry()
+            for i in range(display.get_n_monitors())), key=lambda g: g.y)
+w, h = dialog.get_size()
+dialog.move(rect.x + max(0, (rect.width-w)//2), rect.y + max(0, (rect.height-h)//2))
+answer = dialog.run()
+dialog.destroy()
+if answer == Gtk.ResponseType.OK:
+    os.execl("/usr/bin/gnome-network-displays", "gnome-network-displays")

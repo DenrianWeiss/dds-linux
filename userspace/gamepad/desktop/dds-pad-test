@@ -1,0 +1,98 @@
+#!/usr/bin/python3
+"""Show built-in MCU and board button input without grabbing it."""
+import os,struct,fcntl
+from pathlib import Path
+import gi
+gi.require_version('Gtk','3.0')
+from gi.repository import Gtk,GLib
+KEYS={304:'A',305:'B',307:'X',308:'Y',310:'L1',311:'R1',312:'L2',313:'R2',
+      317:'L3',318:'R3',314:'SELECT',315:'START',88:'F12',158:'返回',68:'F10',87:'F11',
+      114:'音量 −',115:'音量 +'}
+AXES=[(0,'左 X'),(1,'左 Y'),(3,'右 X'),(4,'右 Y')]
+w=Gtk.Window(title='RG DDS · 手柄与机身按键')
+w.set_default_size(790,500)
+w.set_position(Gtk.WindowPosition.CENTER)
+w.connect('destroy',Gtk.main_quit)
+grid=Gtk.Grid(column_spacing=10,row_spacing=9,margin=18,column_homogeneous=True)
+w.add(grid)
+headline=Gtk.Label(label='按下按键可查看编号，松开后保留勾号')
+grid.attach(headline,0,0,6,1)
+bars=[]
+for row,(code,name) in enumerate(AXES,1):
+    bar=Gtk.ProgressBar(show_text=True,hexpand=True)
+    grid.attach(Gtk.Label(label=name),0,row,1,1)
+    grid.attach(bar,1,row,5,1)
+    bars.append((code,bar))
+hat=Gtk.Label()
+grid.attach(hat,0,5,6,1)
+labels={}
+for i,(code,name) in enumerate(KEYS.items()):
+    label=Gtk.Label(label=name)
+    label.set_size_request(96,38)
+    grid.attach(label,i%6,6+i//6,1,1)
+    labels[code]=label
+history=Gtk.Label()
+grid.attach(history,0,9,6,1)
+reset=Gtk.Button(label='重新测试')
+grid.attach(reset,2,10,2,1)
+seen=set()
+down=set()
+ranges={}
+directions=set()
+last=[]
+def clear(*_):
+    seen.clear()
+    ranges.clear()
+    directions.clear()
+    last.clear()
+    history.set_text('')
+    headline.set_text('按下按键可查看编号，松开后保留勾号')
+reset.connect('clicked',clear)
+sources={}
+for d in Path('/sys/class/input').glob('event*'):
+    name=(d/'device/name').read_text().strip()
+    if name in ('retrogame_joypad','gpio-keys','pmic_resin'):
+        try:
+            sources[name]=os.open('/dev/input/'+d.name,os.O_RDONLY|os.O_NONBLOCK)
+        except PermissionError:
+            headline.set_text('没有读取权限　'+name)
+def tick():
+    for name,fd in sources.items():
+        try:
+            data=os.read(fd,24*128)
+        except BlockingIOError:
+            continue
+        for _,_,kind,k,v in struct.iter_unpack('<qqHHi',data):
+            if kind==3 and k in (16,17) and v:
+                directions.add((k,v))
+            if name=='gpio-keys':
+                k={148:87,149:68,202:158}.get(k,k)
+            if kind!=1 or k not in KEYS:
+                continue
+            if v==1:
+                down.add(k)
+                seen.add(k)
+                headline.set_markup(f'<b>{KEYS[k]}　按键码 {k}　{name}</b>')
+                last.append(KEYS[k])
+                del last[:-7]
+                history.set_text('最近按键　'+' → '.join(last))
+            elif v==0:
+                down.discard(k)
+    for code,label in labels.items():
+        label.set_text(('● ' if code in down else '✓ ' if code in seen else '')+KEYS[code])
+    if 'retrogame_joypad' not in sources:
+        return True
+    def axis(code):
+        return struct.unpack('6i',fcntl.ioctl(sources['retrogame_joypad'],0x80184540+code,bytes(24)))[0]
+    for code,bar in bars:
+        v=axis(code)
+        lo,hi=ranges.get(code,(0,0))
+        lo,hi=ranges[code]=min(lo,v),max(hi,v)
+        bar.set_fraction(max(0,min(1,.5+v/32768)))
+        bar.set_text(f'最小 {lo}　　 当前 {v}　　 最大 {hi}')
+    hats=[(17,-1,'↑'),(17,1,'↓'),(16,-1,'←'),(16,1,'→')]
+    hat.set_text('十字键　'+'　'.join(('●' if axis(k)==v else '✓' if (k,v) in directions else '')+a for k,v,a in hats))
+    return True
+w.show_all()
+GLib.timeout_add(24,tick)
+Gtk.main()

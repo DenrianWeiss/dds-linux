@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=RG DDS Display Hotplug
+Name[zh_CN]=掌机外接显示器检测
+Exec=/usr/local/bin/dds-layout --watch
+OnlyShowIn=KDE;

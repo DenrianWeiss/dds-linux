@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Wireless Display (Miracast)
+Name[zh_CN]=无线投屏 (Miracast)
+Exec=/usr/local/bin/dds-cast
+Icon=org.gnome.NetworkDisplays
+Categories=AudioVideo;Network;

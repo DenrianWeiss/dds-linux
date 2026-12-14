@@ -1,0 +1,212 @@
+#!/usr/bin/python3
+"""Apply RG DDS RandR geometry and per-panel touch transformations."""
+import json, os, re, subprocess, sys, time
+from pathlib import Path
+
+def run(*args):
+    return subprocess.check_output(args,text=True).strip()
+
+def outputs(text):
+    result={}
+    current=None
+    for line in text.splitlines():
+        if not line.startswith(' '):
+            m=re.match(r'(\S+) connected\b',line)
+            current=m[1] if m else None
+        elif current and current not in result:
+            m=re.match(r'\s+(\d+)x(\d+)(?:x\d+vid)?\b',line)
+            if m: result[current]=tuple(map(int,m.groups()))
+    return result
+
+def plan(modes,c):
+    panels=[n for n in modes if 'DSI' in n.upper()]
+    panels.sort(key=lambda n: -max(modes[n]))
+    top=c.get('top') or next(iter(panels),None)
+    bottom=c.get('bottom') or next((n for n in panels if n!=top),None)
+    if top not in modes or bottom not in modes or top==bottom: return {}
+    result={}
+    for n,key in ((top,'top'),(bottom,'bottom')):
+        w,h=modes[n]
+        rot=c.get(key+'_rotation') or ('right' if h>w else 'normal')
+        if rot in ('left','right'): w,h=h,w
+        result[key]=(n,rot,w,h)
+    width=max(v[2] for v in result.values())
+    y=0
+    for key,(n,r,w,h) in result.items():
+        result[key]=(n,r,w,h,(width-w)//2,y)
+        y+=h
+    return result
+
+def matrix(box,width,height):
+    n,r,w,h,x,y=box
+    # Map native panel coordinates back into the desktop. This is the
+    # inverse of the RandR scanout rotation, before per-panel scaling.
+    a,b,c,d,e,f={'normal':(1,0,0,0,1,0),'right':(0,1,0,-1,0,1),
+                 'left':(0,-1,1,1,0,0),'inverted':(-1,0,1,0,-1,1)}[r]
+    return [a*w/width,b*w/width,(x+c*w)/width,d*h/height,e*h/height,(y+f*h)/height,0,0,1]
+
+def external_modes(text, connector):
+    """Choose an advertised progressive mode within the desktop copy budget."""
+    active=False
+    candidates=[]
+    for line in text.splitlines():
+        if not line.startswith(' '):
+            active=line.startswith(connector+' connected')
+        elif active:
+            match=re.match(r'\s+((\d+)x(\d+)(?:x\d+vid)?)\s+(.+)',line)
+            if not match: continue
+            mode,w,h,rates=match.groups()
+            w,h=int(w),int(h)
+            if w>1920 or h>1080: continue
+            for token in rates.split():
+                if not re.fullmatch(r'\d+(?:\.\d+)?[*+]*',token): continue
+                rate=float(token.rstrip('*+'))
+                if not 23<=rate<=61: continue
+                candidates.append(((rate>=49,w*h,rate),mode,rate))
+    if not candidates: return []
+    candidates.sort(reverse=True)
+    chosen=[candidates[0][1:]]
+    fallback=next((row[1:] for row in candidates if row[1].startswith('1280x720') and row[1]!=chosen[0][0]),None)
+    if fallback: chosen.append(fallback)
+    return chosen
+
+def actual(screen, planned):
+    """Respect the real CRTC rectangles after hotplug or manual XFCE changes."""
+    boxes={}
+    for key,(name,*_) in planned.items():
+        match=re.search('^'+re.escape(name)+r' connected (?:primary )?(\d+)x(\d+)\+(\d+)\+(\d+)(?: (right|left|inverted|normal))? ',screen,re.M)
+        if match:
+            boxes[key]=(name,match[5] or 'normal',*map(int,match.groups()[:4]))
+    return boxes
+
+def apply_layout(args,text,p,connector,extend):
+    if not re.search('^'+re.escape(connector)+r' (?:dis)?connected\b',text,re.M):
+        run(*args)
+        return
+    right=max(x+w for n,r,w,h,x,y in p.values())
+    if extend:
+        for mode,hz in external_modes(text,connector):
+            try:
+                run(*args,'--output',connector,'--mode',mode,'--rate',str(hz),
+                    '--rotate','normal','--pos',f'{right}x0')
+                if re.search('^'+re.escape(connector)+r' connected \d+x\d+\+'+str(right)+r'\+0 ',run('xrandr','--current'),re.M):
+                    return
+            except subprocess.CalledProcessError:
+                pass
+        if connector+' connected' in text:
+            print('DDS: external mode unavailable, keeping internal panels',file=sys.stderr)
+    run(*args,'--output',connector,'--off')
+
+def watch():
+    import gi
+    gi.require_version('Gdk','3.0')
+    from gi.repository import Gdk,GLib
+    screen=Gdk.Screen.get_default()
+    if not screen: return
+    # No recurring xrandr probes. A DRM uevent can precede EDID availability.
+    import socket
+    sock=socket.socket(socket.AF_NETLINK,socket.SOCK_DGRAM,15)
+    sock.bind((0,1))
+    sock.setblocking(False)
+    timer=remap=0
+    def call(flag):
+        try:
+            subprocess.run([sys.executable,__file__,flag],timeout=12,check=True)
+        except (OSError,subprocess.SubprocessError) as e:
+            print('DDS: hotplug',e,file=sys.stderr)
+        return False
+    def reconcile():
+        nonlocal timer
+        timer=0
+        return call('--hotplug')
+    def changed(*_):
+        nonlocal timer
+        try:
+            data,addr=sock.recvfrom(16384)
+        except BlockingIOError:
+            return True
+        if addr[0]==0 and b'SUBSYSTEM=drm' in data.split(b'\0') and b'HOTPLUG=1' in data.split(b'\0'):
+            if timer: GLib.source_remove(timer)
+            timer=GLib.timeout_add(850,reconcile)
+        return True
+    def align():
+        nonlocal remap
+        remap=0
+        if not timer: call('--touch-only')
+        return False
+    def resized(*_):
+        nonlocal remap
+        if remap: GLib.source_remove(remap)
+        remap=GLib.timeout_add(450,align)
+    screen.connect('monitors-changed',resized)
+    screen.connect('size-changed',resized)
+    GLib.io_add_watch(sock.fileno(),GLib.IO_IN,changed)
+    GLib.MainLoop().run()
+
+def main():
+    if '--watch' in sys.argv:
+        watch()
+        return
+    prefs=Path.home()/'.config/dds/external'
+    if '--external' in sys.argv:
+        value=sys.argv[-1]
+        if value not in ('off','extend'): raise ValueError('Use --external off or extend')
+        prefs.parent.mkdir(parents=True,exist_ok=True)
+        prefs.write_text(value+'\n')
+    extend=not prefs.exists() or prefs.read_text().strip()!='off'
+    touch_only='--touch-only' in sys.argv
+    cfg=json.loads(Path('/etc/dds-layout.json').read_text())
+    text=run('xrandr','--query')
+    if 'DUMMY0 connected' in text and 'DUMMY1 ' in text:
+        cfg.update(top='DUMMY0',bottom='DUMMY1')
+    if cfg.get('top')=='DUMMY0' and not touch_only and 'DUMMY1 connected 960x720+120+720' not in text:
+        # Exercise the physical panel geometry on QEMU's Xorg dummy driver.
+        if '960x720' not in text:
+            subprocess.run(['xrandr','--newmode','960x720','55.00','960','1008','1104','1248','720','723','727','748'])
+        subprocess.run(['xrandr','--addmode','DUMMY1','960x720'])
+        run('xrandr','--output','DUMMY1','--mode','960x720','--pos','120x720')
+        text=run('xrandr','--query')
+    modes=outputs(text)
+    if cfg.get('bottom')=='DUMMY1':
+        modes.update(DUMMY0=(1200,720),DUMMY1=(960,720))
+    p=plan(modes,cfg)
+    if not p:
+        print('DDS: missing panel pair',modes)
+        return
+    args=['xrandr']
+    for k,(n,r,w,h,x,y) in p.items():
+        mode='%dx%d'%modes[n]
+        if re.search(r'^\s+'+mode+r'x60vid\s',text,re.M): mode+='x60vid'
+        args+=['--output',n,'--mode',mode,'--rotate',r,'--pos',f'{x}x{y}']
+        if k=='top': args+=['--primary']
+    connector=cfg.get('external','DP-1')
+    if not touch_only:
+        apply_layout(args,text,p,connector,extend)
+    screen=run('xrandr','--current')
+    p=actual(screen,p)
+    sw,sh=map(int,re.search(r'current (\d+) x (\d+)',screen).groups())
+    for i in re.findall(r'id=(\d+)[^\n]*slave\s+pointer',run('xinput','--list','--short')):
+        try:
+            props=run('xinput','--list-props',i)
+            ev=re.search(r'/dev/input/(event\d+)',props)
+            if not ev: continue
+            dev=Path('/sys/class/input',ev[1],'device')
+            phys=(dev/'phys').read_text().strip() or (dev/'name').read_text().strip()
+            key=cfg.get('touch',{}).get(phys)
+            if key not in p: continue
+            run('xinput','set-prop',i,'Coordinate Transformation Matrix',*map(str,matrix(p[key],sw,sh)))
+            print(phys,'->',p[key][0])
+        except (OSError,subprocess.CalledProcessError) as e: print(e,file=sys.stderr)
+    if '--session' in sys.argv and 'bottom' in p:
+        n,r,w,h,x,y=p['bottom']
+        subprocess.Popen(['dds-night-panel','--restore'])
+
+if __name__=='__main__':
+    if '--session' in sys.argv:
+        subprocess.run(['xset','s','off'])
+        subprocess.run(['xset','-dpms'])
+        if subprocess.run(['pgrep','-x','fcitx5'],capture_output=True).returncode:
+            subprocess.Popen(['fcitx5','-d'])
+    try: main()
+    except (OSError, ValueError, subprocess.CalledProcessError) as ex:
+        print('DDS layout:',ex,file=sys.stderr)

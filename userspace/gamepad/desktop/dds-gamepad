@@ -1,0 +1,107 @@
+#!/usr/bin/python3
+"""Touch settings for the RG DDS Rumble virtual controller."""
+import fcntl,os,sys
+from pathlib import Path
+import gi
+gi.require_version('Gtk','3.0')
+from gi.repository import Gtk,Gdk
+config=Path('/var/lib/dds-pad/tuning')
+default=(0,0,100,100,0,0,1,0,8)
+limits=((0,40),(0,40),(50,200),(50,200),(0,15),(0,1),(0,1),(0,15),(2,15))
+
+def read():
+    try:
+        with config.open('rb') as f:
+            data=f.read(96)
+        fields=data.split()
+        if len(data)<96 and len(fields)==9 and all(x.isdigit() for x in fields):
+            vals=tuple(map(int,fields))
+            if all(a<=v<=b for v,(a,b) in zip(vals,limits)):return vals
+    except (ValueError,OSError):pass
+    return default
+
+def save(values):
+    with config.open('r+b',buffering=0) as f:
+        fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        payload=(' '.join(map(str,values))+'\n').encode()
+        if f.write(payload)!=len(payload):raise OSError()
+        f.truncate()
+        os.fsync(f.fileno())
+    if read()!=values:raise OSError()
+
+def show(app):
+    if app.get_active_window():
+        app.get_active_window().present()
+        return
+    win=Gtk.ApplicationWindow(application=app,title='RG DDS · 游戏手柄调节')
+    win.set_resizable(False)
+    win.connect('key-press-event',lambda w,e:w.close() if e.keyval==Gdk.KEY_Escape else False)
+    box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=10,margin=18)
+    win.add(box)
+    def row():
+        r=Gtk.Box(spacing=10,homogeneous=True)
+        box.add(r)
+        return r
+    def button(r,name):
+        b=Gtk.ToggleButton(label=name)
+        b.set_size_request(-1,46)
+        r.add(b)
+        return b
+    def scale(r,i):
+        s=Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL,*limits[i],1)
+        s.set_digits(0)
+        s.set_size_request(320,58)
+        r.add(s)
+        return s
+    status=Gtk.Label(label='仅影响 dds-play 启动的虚拟手柄。保存后约半秒生效。')
+    box.add(status)
+    sliders=[]
+    for offset,name in [(0,'附加死区 (%)'),(2,'灵敏度 (%)')]:
+        titles=row()
+        r=row()
+        for i,side in enumerate(('左摇杆','右摇杆')):
+            titles.add(Gtk.Label(label=side+' · '+name))
+            sliders.append(scale(r,i+offset))
+    r=row()
+    invert=[button(r,label+' 反向') for label in ('左 X','左 Y','右 X','右 Y')]
+    r=row()
+    swap=button(r,'交换 A/B 和 X/Y')
+    rumble=button(r,'允许游戏震动')
+    r=row()
+    r.add(Gtk.Label(label='连发频率（次/秒）'))
+    hz=scale(r,8)
+    r=row()
+    turbo=[button(r,'连发 '+x) for x in 'ABXY']
+    box.add(Gtk.Label(label='连发按原始键位选择，松手即停。灵敏度 100% 为线性。'))
+    def load(v):
+        for s,n in zip(sliders,v):s.set_value(n)
+        for group,mask in [(invert,v[4]),(turbo,v[7])]:
+            for i,b in enumerate(group):b.set_active(bool(mask&(1<<i)))
+        swap.set_active(bool(v[5]))
+        rumble.set_active(bool(v[6]))
+        hz.set_value(v[8])
+    load(read())
+    def mask(group):
+        return sum(1<<i for i,b in enumerate(group) if b.get_active())
+    def apply():
+        try:
+            save((*[int(s.get_value()) for s in sliders],mask(invert),
+                  int(swap.get_active()),int(rumble.get_active()),mask(turbo),int(hz.get_value())))
+            win.close()
+        except OSError:status.set_text('无法保存手柄设置，请检查文件权限。')
+    r=row()
+    for label,cb in [('恢复默认',lambda:load(default)),('取消',win.close),('保存并应用',apply)]:
+        b=Gtk.Button(label=label)
+        b.set_size_request(-1,48)
+        b.connect('clicked',lambda _,fn=cb:fn())
+        r.add(b)
+    win.show_all()
+    d=Gdk.Display.get_default()
+    g=max((d.get_monitor(i).get_geometry() for i in range(d.get_n_monitors())),key=lambda g:g.y)
+    w,h=win.get_size()
+    win.move(g.x+(g.width-w)//2,g.y+(g.height-h)//2)
+
+if __name__=='__main__':
+    app=Gtk.Application(application_id='org.dds.GamepadTuning')
+    app.connect('activate',show)
+    sys.exit(app.run([]))

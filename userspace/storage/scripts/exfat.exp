@@ -1,0 +1,56 @@
+set timeout 125
+set login dds
+if {[file exists work/username]} {
+ set f [open work/username r]
+ set login [string trim [read $f]]
+ close $f
+}
+set f [open work/password r]
+set pw [string trim [read $f]]
+close $f
+spawn {*}$argv
+match_max 1048576
+expect {
+ "DDS: persistent /dev/vda/dds-root.ext4" {}
+ timeout {exit 1}
+ eof {puts "Unexpected QEMU exit: [wait]"; exit 2}
+}
+expect {
+ "rg-dds login:" {send "$login\r"}
+ timeout {exit 3}
+ eof {puts "Unexpected QEMU exit: [wait]"; exit 4}
+}
+expect "Password:"
+log_user 0
+send "$pw\r"
+expect {
+ -re {[$] $} {}
+ timeout {exit 5}
+ eof {puts "Unexpected QEMU exit: [wait]"; exit 6}
+}
+log_user 1
+send "unset HISTFILE; findmnt -no SOURCE /; $env(CMD) && echo TEST-\$((6*7))-OK\r"
+expect {
+ "TEST-42-OK" {}
+ timeout {exit 7}
+ eof {puts "Unexpected QEMU exit: [wait]"; exit 8}
+}
+set action poweroff
+if {[info exists env(DDS_VM_REBOOT)] && $env(DDS_VM_REBOOT) eq "1"} {set action reboot}
+send "sudo -S -p 'CHECK-%u' systemctl $action\r"
+expect {
+ "CHECK-dds" {log_user 0; send "$pw\r"; expect -re {\r\n}; log_user 1}
+ timeout {exit 9}
+ eof {puts "Unexpected QEMU exit: [wait]"; exit 10}
+}
+expect {
+ eof {
+  set result [wait]
+  if {[llength $result] != 4 || [lindex $result 2] != 0 || [lindex $result 3] != 0} {
+   puts "QEMU failed: $result"
+   exit 12
+  }
+  exit 0
+ }
+ timeout {exit 11}
+}

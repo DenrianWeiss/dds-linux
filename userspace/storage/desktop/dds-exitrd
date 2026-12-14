@@ -1,0 +1,21 @@
+#!/bin/bash
+# Prepare a tiny exit environment only for the known file-backed DDS root.
+set -eu
+loop=$(findmnt -nro SOURCE /)
+[[ $loop =~ ^/dev/loop[0-9]+$ ]] || exit 0
+[[ $(cat "/sys/block/${loop##*/}/loop/backing_file") =~ ^/media/dds-card/dds-(root|kde)\.ext4$ ]] || exit 0
+[[ $(findmnt -nro FSTYPE -M /media/dds-card) == exfat ]] || exit 0
+card=$(findmnt -nro SOURCE -M /media/dds-card)
+[[ $card =~ ^/dev/(mmcblk[0-9]+p[0-9]+|vda[0-9]*)$ ]] || exit 0
+[[ $(findmnt -nro FSTYPE -T /run) == tmpfs ]] || exit 1
+dest=/run/initramfs
+# Other initramfs managers own any pre-existing shutdown program.
+[[ ! -e $dest/shutdown ]] || exit 0
+install -d -m700 "$dest"
+install -d "$dest"/{bin,dev,proc,sys,oldroot,card,run}
+install -m755 /usr/local/lib/dds-exitrd/busybox "$dest/bin/"
+ln -sf busybox "$dest/bin/sh"
+printf '%s\n' "$loop" >"$dest/root-device"
+printf '%s\n' "$card" >"$dest/card-device"
+install -m755 /usr/local/lib/dds-exitrd/shutdown "$dest/shutdown.new"
+mv "$dest/shutdown.new" "$dest/shutdown"

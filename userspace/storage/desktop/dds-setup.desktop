@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=系统初始化
+Name[en]=DDS Setup
+Exec=/usr/local/sbin/dds-setup-next
+Icon=preferences-system
+Categories=Settings;System;
+Terminal=false

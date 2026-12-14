@@ -1,0 +1,7 @@
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        subject.local && subject.active && subject.user == "dds" &&
+        action.lookup("unit") == "dds-motion.service" &&
+        ["start", "stop"].indexOf(action.lookup("verb")) !== -1)
+        return polkit.Result.YES;
+});

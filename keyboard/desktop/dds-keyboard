@@ -1,0 +1,759 @@
+#!/usr/bin/python3
+"""Lower display keyboard and relative touchpad for KDE Plasma X11."""
+import ctypes as c
+import json,os,subprocess,sys,time,math,signal
+from pathlib import Path
+import gi
+gi.require_version('Gtk','3.0')
+gi.require_version('Gdk','3.0')
+from gi.repository import Gtk,Gdk,GLib
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+from dds_sticks import Sticks, options as stick_options
+config=Path.home()/'.config/dds/keyboard.json'
+styles={
+'3DS':('#d5e4ec','#ffffff','#b2c9d5','#26455a','#00a895','#ffffff',12,'#89a9bc'),
+'KDE':('#202a36','#374557','#293542','#eff5ff','#247cd1','#ffffff',5,'#526577'),
+'Android':('#e5e9f7','#faf9ff','#cddaf3','#233250','#315fba','#ffffff',26,'#e5e9f7')}
+modes=('键盘','触摸板','共存')
+def load():
+    try:
+        data=json.loads(config.read_text())
+        return tuple(data[k] if data[k] in opts else opts[0] for k,opts in
+           [('theme',tuple(styles)),('mode',modes)])
+    except (OSError,ValueError,KeyError,TypeError):return '3DS','键盘'
+def save(theme,mode):
+    config.parent.mkdir(parents=True,exist_ok=True)
+    tmp=config.with_suffix('.tmp')
+    tmp.write_text(json.dumps(dict(theme=theme,mode=mode),ensure_ascii=False))
+    tmp.replace(config)
+
+class Pointer:
+    def __init__(self):
+        self.x=c.CDLL('libX11.so.6')
+        self.t=c.CDLL('libXtst.so.6')
+        self.x.XOpenDisplay.restype=c.c_void_p
+        self.d=c.c_void_p(self.x.XOpenDisplay(None))
+        if not self.d:raise RuntimeError('X11 unavailable')
+        self.pos=[600.,360.]
+        self.drag=False
+    def move(self,dx=0,dy=0,desktop=False):
+        self.pos=[max(0,min(high,p+v)) for high,p,v in zip((1199,1439 if desktop else 719),self.pos,(dx,dy))]
+        if self.pos[1]>=720:self.pos[0]=min(1079,max(120,self.pos[0]))
+        self.t.XTestFakeMotionEvent(self.d,-1,round(self.pos[0]),round(self.pos[1]),0)
+        self.x.XFlush(self.d)
+    def button(self,b,state,desktop=False):
+        self.move(desktop=desktop)
+        self.t.XTestFakeButtonEvent(self.d,b,int(state),0)
+        self.x.XFlush(self.d)
+    def click(self,b,desktop=False):
+        self.button(b,1,desktop)
+        self.button(b,0,desktop)
+    def release(self):
+        if self.drag:self.button(1,0)
+        self.drag=False
+
+import fcntl,struct
+from gi.repository import Gio,Pango
+
+class Candidates:
+    name='org.kde.impanel'
+    path='/org/kde/impanel'
+    iface='org.kde.impanel2'
+    def __init__(self,board):
+        self.board=board
+        self.data=([],False,False)
+        self.bus=Gio.bus_get_sync(Gio.BusType.SESSION,None)
+        xml='<node><interface name="org.kde.impanel2"><method name="SetLookupTable">'+''.join('<arg type="'+s+'" direction="in"/>' for s in ('as','as','as','b','b','i','i'))+'</method></interface></node>'
+        self.node=Gio.DBusNodeInfo.new_for_xml(xml)
+        self.reg=self.bus.register_object(self.path,self.node.interfaces[0],self.call,None,None)
+        self.owner=Gio.bus_own_name_on_connection(self.bus,self.name,Gio.BusNameOwnerFlags.DO_NOT_QUEUE,self.ready,None)
+        self.sub=self.bus.signal_subscribe('org.kde.kimpanel.inputmethod','org.kde.kimpanel.inputmethod','ShowLookupTable','/kimpanel',None,0,self.visible)
+    def ready(self,*args):
+        self.signal('PanelCreated')
+    def visible(self,b,s,p,i,n,params):
+        if not params.unpack()[0]:
+            self.data=([],False,False)
+            self.board.candidates()
+    def call(self,b,s,p,i,n,params,inv):
+        _,texts,_,prev,nxt,_,_=params.unpack()
+        self.data=(texts,prev,nxt)
+        inv.return_value(None)
+        self.board.candidates()
+    def signal(self,name,index=None):
+        value=None if index is None else GLib.Variant('(i)',(index,))
+        self.bus.emit_signal(None,self.path,self.name,name,value)
+    def close(self):
+        self.bus.signal_unsubscribe(self.sub)
+        Gio.bus_unown_name(self.owner)
+        self.bus.unregister_object(self.reg)
+
+class Surface:
+    # Direct type-B multitouch keeps the X core pointer on the upper display.
+    event=struct.Struct('@llHHi')
+    def __init__(self,board,grab=True):
+        self.board=board
+        self.fd=None
+        self.slot=0
+        self.points={}
+        self.coords={}
+        self.active={}
+        self.buttons={}
+        self.gesture=None
+        self.lasttap=0
+        self.autodrag=False
+        if not grab:return
+        for path in Path('/sys/class/input').glob('event*'):
+            if (path/'device/name').read_text().strip()!='fts_ts_sec':continue
+            fd=os.open('/dev/input/'+path.name,os.O_RDONLY|os.O_NONBLOCK)
+            try:
+                fcntl.ioctl(fd,0x40044590,1)
+            except OSError:
+                os.close(fd)
+                raise
+            self.fd=fd
+            self.source=GLib.io_add_watch(fd,GLib.IO_IN|GLib.IO_HUP|GLib.IO_ERR,self.read)
+            break
+    def close(self):
+        if self.fd is not None:
+            GLib.source_remove(self.source)
+            try:fcntl.ioctl(self.fd,0x40044590,0)
+            except OSError:pass
+            finally:
+                os.close(self.fd)
+                self.fd=None
+            # Finish before the transient application unit exits.
+            try:subprocess.run(['/usr/local/bin/dds-layout','--touch-only'],stdout=subprocess.DEVNULL,timeout=3)
+            except (OSError,subprocess.TimeoutExpired):pass
+    def read(self,fd,flags):
+        try:
+            if flags & (GLib.IO_HUP|GLib.IO_ERR):raise OSError()
+            data=os.read(fd,24*128)
+            if not data:raise OSError()
+            for _,_,t,k,v in self.event.iter_unpack(data):
+                if t==3:
+                    if k==47:self.slot=v
+                    elif k==57:
+                        if v<0:self.points.pop(self.slot,None)
+                        else:self.points[self.slot]=v
+                    elif k in (53,54):self.coords.setdefault(self.slot,[0,0])[k-53]=v
+                elif t==0 and k==3:raise OSError('touch events dropped')
+                elif t==0 and k==0:
+                    frame={tid:(self.coords[slot][1],719-self.coords[slot][0]) for slot,tid in self.points.items() if slot in self.coords}
+                    self.frame(frame)
+                    if self.fd is None:return False
+        except Exception:
+            self.board.close()
+            return False
+        return True
+    def hit(self,x,y):
+        for widget in self.board.targets:
+            if not widget.get_mapped():continue
+            pos=widget.translate_coordinates(self.board.win,0,0)
+            if pos and pos[0]<=x<pos[0]+widget.get_allocated_width() and pos[1]<=y<pos[1]+widget.get_allocated_height():
+                return widget
+    def frame(self,frame):
+        for tid,xy in frame.items():
+            if tid not in self.active:
+                w=self.hit(*xy)
+                if w is not None:
+                    self.buttons[tid]=w
+                    if isinstance(w,Gtk.Button) and w.get_label()=="Meta":self.meta_time=time.monotonic()
+                    if isinstance(w,Gtk.Button):w.set_state_flags(Gtk.StateFlags.ACTIVE,False)
+        if self.board.tool=='pen':
+            self.board.pen_frame({i:xy for i,xy in frame.items() if self.buttons.get(i) is self.board.paper})
+        pad={i:xy for i,xy in frame.items() if self.buttons.get(i) is self.board.pad and self.board.pad is not None}
+        if pad or self.gesture:self.track(pad)
+        for tid,xy in self.active.items():
+            if tid in frame:continue
+            w=self.buttons.pop(tid,None)
+            if isinstance(w,Gtk.Button) and w in self.board.targets:
+                w.unset_state_flags(Gtk.StateFlags.ACTIVE)
+                if w.get_sensitive() and self.hit(*xy) is w:
+                    if w.get_label()=='Meta' and time.monotonic()-self.meta_time>=.48:self.board.key('meta')
+                    else:w.clicked()
+        self.active=frame
+    def track(self,pad):
+        p=self.board.pointer
+        now=time.monotonic()
+        if not pad:
+            if self.autodrag:
+                p.release()
+                self.autodrag=False
+            elif self.travel<12 and now-self.start<(.65 if self.n==2 else .35):
+                if self.n==1 and not p.drag:
+                    p.click(1)
+                    self.lasttap=now
+                elif self.n==2:p.click(3)
+            self.gesture=None
+            return
+        n=len(pad)
+        xy=list(pad.values())
+        x,y=(sum(z)/n for z in zip(*xy))
+        gap=math.dist(*xy) if n==2 else 0
+        if not self.gesture:
+            self.travel=0
+            self.start=now
+            self.n=0
+            self.mode=None
+            self.sx=self.sy=self.zoom=0
+        if n>self.n:self.n=n
+        if self.gesture and self.gesture[0]==set(pad) and self.n==n:
+            _,oldx,oldy,oldgap=self.gesture
+            dx,dy=x-oldx,y-oldy
+            self.travel+=math.hypot(dx,dy)+abs(gap-oldgap)
+            self.sx+=dx
+            self.sy+=dy
+            self.zoom+=gap-oldgap
+            if n==1:
+                if self.travel>10 and self.start-self.lasttap<.28 and not p.drag:
+                    self.autodrag=p.drag=True
+                    p.button(1,1)
+                p.move(dx*1.65,dy*1.65)
+            elif n==2:
+                if not self.mode and max(abs(self.sx),abs(self.sy),abs(self.zoom))>12:
+                    self.mode='zoom' if abs(self.zoom)>1.4*max(abs(self.sx),abs(self.sy)) else 'scroll'
+                if self.mode=='zoom' and abs(self.zoom)>42:
+                    self.board.chord('ctrl+plus' if self.zoom>0 else 'ctrl+minus')
+                    self.zoom=0
+                elif self.mode=='scroll':
+                    if abs(self.sy)>20:
+                        p.click(4 if self.sy>0 else 5)
+                        self.sy=0
+                    if abs(self.sx)>24:
+                        p.click(6 if self.sx>0 else 7)
+                        self.sx=0
+            elif n==3 and not self.mode and max(abs(self.sx),abs(self.sy))>68:
+                self.mode='swipe'
+                if abs(self.sx)>abs(self.sy):self.board.chord('alt+Tab' if self.sx<0 else 'alt+shift+Tab')
+                else:self.board.chord('super+d' if self.sy>0 else 'ctrl+F10')
+        self.gesture=(set(pad),x,y,gap)
+
+class Board(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id='org.dds.LowerBoard')
+        self.win=None
+        self.theme,self.mode=load()
+        self.settings=False
+        self.shift=self.symbol=False
+        self.mods=set()
+        self.fingers={}
+        self.css=Gtk.CssProvider()
+        self.timer=0
+        self.surface=None
+        self.pointer=Pointer()
+        self.sticks=Sticks(self)
+        self.tool=self.pen=self.recording=None
+        self.restore=False
+    def do_activate(self):
+        if self.restore:
+            self.restore=False
+            self.sticks.sync()
+            return
+        if self.win:
+            self.close()
+            return
+        self.hold()
+        w=self.win=Gtk.Window(type=Gtk.WindowType.POPUP)
+        w.set_title('DDS Lower Keyboard')
+        w.set_accept_focus(False)
+        w.set_focus_on_map(False)
+        w.set_keep_above(True)
+        w.set_name('base')
+        w.set_resizable(False)
+        w.set_default_size(960,720)
+        w.move(120,720)
+        Gtk.StyleContext.add_provider_for_screen(w.get_screen(),self.css,800)
+        self.panel=Candidates(self)
+        self.build()
+        try:self.surface=Surface(self)
+        except OSError as exc:
+            self.surface=Surface(self,False)
+            print('DDS lower touch:',exc,file=sys.stderr)
+    def close(self):
+        if not self.win:return
+        self.stop_record()
+        self.tool=None
+        if self.pen:self.pen.close();self.pen=None
+        self.settings=self.shift=self.symbol=False
+        self.mods.clear()
+        self.win.hide()
+        Gtk.StyleContext.remove_provider_for_screen(self.win.get_screen(),self.css)
+        self.cancel()
+        if self.surface:self.surface.close()
+        self.panel.close()
+        self.win.destroy()
+        self.win=None
+        self.sticks.sync()
+        self.release()
+    def cancel(self):
+        self.pointer.release()
+        self.fingers.clear()
+        if self.timer: GLib.source_remove(self.timer)
+        self.timer=0
+    def style(self):
+        bg,key,sub,fg,accent,on,r,border=styles[self.theme]
+        effect='background-image:linear-gradient(#ffffff,#e6eef3);box-shadow:0 3px #a5bdca;' if self.theme=='3DS' else ''
+        self.css.load_from_data(f"""
+        #base {{background:{bg};}}
+        label {{color:inherit;font-family:"Noto Sans CJK SC";font-size:16px;font-weight:600;}}
+        button {{background:{key};color:{fg};border:1px solid {border};border-radius:{r}px;
+           padding:0;min-height:0;min-width:0;box-shadow:none;text-shadow:none;{effect}}}
+        button#tool {{background:{sub};box-shadow:none;}}
+        button#active,button:active {{background:{accent};color:{on};box-shadow:none;}}
+        #pad {{background:{sub};color:{fg};border-radius:{r+5}px;border:2px solid {border};}}
+        #strip {{background:{key};border-radius:{r}px;}}
+        button#word {{background:transparent;box-shadow:none;border:0;}}
+        button#word:active {{background:{accent};color:{on};}}
+        button#icon {{background:transparent;box-shadow:none;border:0;}}
+        button#icon:active,button#page:active {{background:{sub};}}
+        button#lang {{background:{accent};color:{on};box-shadow:none;border:0;}}
+        button#selected,button#choice {{background:{key};box-shadow:none;border:3px solid {key};}}
+        button#selected {{border-color:{accent};}}
+        #heading {{color:{fg};font-size:18px;}}
+        button#page {{background:transparent;box-shadow:none;border:0;}}
+        button#page label {{font-size:26px;}}
+        button#word label {{font-size:21px;}}
+        #base button.stickleft {{box-shadow:inset 0 0 0 4px #009bea;}}
+        #base button.stickright {{box-shadow:inset 0 0 0 4px #fa772b;}}
+        #base button.stickleft.stickright {{box-shadow:inset 0 0 0 3px #009bea,inset 0 0 0 6px #fa772b;}}
+        button:disabled {{opacity:.62;}}
+
+        """.encode())
+    def button(self,text,fn,kind=''):
+        b=Gtk.Button(label=text)
+        self.targets.append(b)
+        b.set_can_focus(False)
+        b.set_focus_on_click(False)
+        if kind:b.set_name(kind)
+        b.connect('clicked',lambda *_:fn())
+        return b
+    def switch(self,attr,value):
+        self.cancel()
+        setattr(self,attr,value)
+        save(self.theme,self.mode)
+        self.build()
+    def im(self,arg):
+        try:return subprocess.check_output(['fcitx5-remote',arg],timeout=1,text=True).strip()
+        except (OSError,subprocess.SubprocessError):return ''
+    def language(self):
+        self.im('-c' if self.im('-n')=='pinyin' else '-o')
+        self.lang.set_label('中文' if self.im('-n')=='pinyin' else 'EN')
+    def chord(self,name):
+        subprocess.run(['xdotool','key','--delay','0',name],timeout=2)
+    def launcher(self):
+        try:
+            self.panel.bus.call_sync('org.kde.plasmashell','/PlasmaShell','org.kde.PlasmaShell','activateLauncherMenu',None,None,Gio.DBusCallFlags.NONE,1000,None)
+        except GLib.Error:self.chord('alt+F1')
+    def key(self,name):
+        if name=='super' and not self.mods and not self.shift:
+            self.launcher()
+            return
+        if name in ('ctrl','alt','meta'):
+            self.mods.symmetric_difference_update({'super' if name=='meta' else name})
+            self.build()
+            return
+        if name=='Shift':
+            self.shift=not self.shift
+            self.build()
+            return
+        chord='+'.join(sorted(self.mods)+(['shift'] if self.shift else [])+[name])
+        self.chord(chord)
+        if self.mods or self.shift:
+            self.mods.clear()
+            self.shift=False
+            self.build()
+    def options(self,opened=True):
+        self.cancel()
+        self.settings=opened
+        self.build()
+    def icon(self,shape,action):
+        b=self.button('',action,'icon')
+        b.get_accessible().set_name({'gear':'键盘设置','down':'隐藏键盘','back':'返回'}[shape])
+        b.remove(b.get_child())
+        art=Gtk.DrawingArea()
+        art.set_size_request(32,32)
+        b.add(art)
+        def draw(w,cr):
+            cr.translate(w.get_allocated_width()/2,w.get_allocated_height()/2)
+            Gdk.cairo_set_source_rgba(cr,b.get_style_context().get_color(b.get_state_flags()))
+            cr.set_line_cap(1)
+            cr.set_line_join(1)
+            cr.set_line_width(2.6)
+            if shape=='gear':
+                for i in range(8):
+                    for delta,r in [(-.5,10),(-.31,10),(-.21,13),(.21,13),(.31,10)]:
+                        t=(i+delta)*math.pi/4
+                        cr.line_to(r*math.cos(t),r*math.sin(t))
+                cr.close_path()
+                cr.stroke()
+                cr.arc(0,0,4.3,0,2*math.pi)
+            elif shape=='down':
+                cr.move_to(-10,-4)
+                cr.line_to(0,6)
+                cr.line_to(10,-4)
+            else:
+                cr.move_to(-10,0)
+                cr.line_to(10,0)
+                cr.move_to(-1,-9)
+                cr.line_to(-10,0)
+                cr.line_to(-1,9)
+            cr.stroke()
+            return False
+        art.connect('draw',draw)
+        b.set_size_request(62,60)
+        return b
+    def preview(self,w,cr,attr,value):
+        bg,key,sub,fg,accent,on,r,border=styles[value if attr=='theme' else self.theme]
+        mode=value if attr=='mode' else '键盘'
+        def rect(x,y,width,height,radius,color):
+            c=Gdk.RGBA()
+            c.parse(color)
+            Gdk.cairo_set_source_rgba(cr,c)
+            for i,(a,b) in enumerate(((x+width-radius,y+radius),(x+width-radius,y+height-radius),(x+radius,y+height-radius),(x+radius,y+radius))):
+                cr.arc(a,b,radius,(i-1)*math.pi/2,i*math.pi/2)
+            cr.close_path()
+            cr.fill()
+        cr.translate(w.get_allocated_width()/2-72,w.get_allocated_height()/2-42)
+        cr.scale(.8,.8)
+        rect(0,0,180,104,12,bg)
+        rect(8,7,164,12,5,key)
+        rect(12,11,12,4,2,accent)
+        if mode!='触摸板':
+            for y in range(3 if mode=='共存' else 4):
+                for x in range(9):
+                    rect(8+x*18.5,25+y*18,16,15,min(7,r/3),accent if (x,y)==(8,2) else key)
+        if mode!='键盘':
+            top=25 if mode=='触摸板' else 79
+            rect(8,top,164,96-top,5,sub)
+        return False
+    def set_stick(self,which):
+        self.sticks.change(which)
+        self.build()
+    def tool_page(self,name):
+        self.stop_record()
+        self.cancel()
+        self.tool=name
+        self.settings=bool(name)
+        self.lines=[]
+        self.words=[]
+        self.page=0
+        self.rec_text=''
+        self.build()
+    def output(self,text):
+        if not text:return
+        self.im('-c')
+        # Remapped X keycodes can disappear before GTK consumes a CJK character.
+        clip=Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        if not hasattr(self,'restore_clip'):
+            self.restore_clip=clip.wait_for_text()
+        elif self.clip_timer:GLib.source_remove(self.clip_timer)
+        clip.set_text(text,-1)
+        def restore():
+            previous=self.restore_clip
+            del self.restore_clip
+            if clip.wait_for_text()==text:
+                if previous is None:clip.clear()
+                else:clip.set_text(previous,-1)
+            self.clip_held=False
+            self.release()
+            return False
+        self.clip_timer=GLib.timeout_add(650,restore)
+        if not getattr(self,'clip_held',False):
+            self.hold()
+            self.clip_held=True
+        win=subprocess.run(['xdotool','getactivewindow'],capture_output=True,text=True).stdout.strip()
+        wm=subprocess.run(['xprop','-id',win,'WM_CLASS'],capture_output=True,text=True).stdout.lower() if win.isdecimal() else ''
+        terminal=any(t in wm for t in ('konsole','xterm','gnome-terminal','xfce4-terminal'))
+        self.chord('ctrl+shift+v' if terminal else 'ctrl+v')
+    def pen_frame(self,pts):
+        if not pts:
+            if self.writing:self.read_pen()
+            self.writing=False
+            return
+        x,y=next(iter(pts.values()))
+        left,top=self.paper.translate_coordinates(self.win,0,0)
+        pt=(min(510,max(0,x-left)),min(510,max(0,y-top)))
+        if not self.writing:
+            if len(self.lines)>60:return
+            self.lines.append([])
+            self.writing=True
+        if not self.lines[-1] or math.dist(self.lines[-1][-1],pt)>2:
+            self.lines[-1].append(pt)
+            self.paper.queue_draw()
+    def draw_pen(self,w,cr):
+        cr.set_source_rgb(.98,.99,1)
+        cr.paint()
+        cr.set_source_rgb(.73,.81,.85)
+        cr.set_dash([8,9])
+        for x,y in [(510,0),(0,510)]:
+            cr.move_to((510-x)/2,(510-y)/2)
+            cr.rel_line_to(x,y)
+        cr.stroke()
+        cr.set_dash([])
+        cr.set_source_rgb(.16,.23,.32)
+        cr.set_line_width(7)
+        cr.set_line_cap(1)
+        cr.set_line_join(1)
+        for line in self.lines:
+            if not line:continue
+            cr.move_to(*line[0])
+            for pt in line:cr.line_to(*pt)
+            cr.rel_line_to(.1,0)
+            cr.stroke()
+    def read_pen(self,undo=False):
+        if undo and self.lines:self.lines.pop()
+        self.page=0
+        self.words=self.pen.read(self.lines,510,510) if self.lines else []
+        self.show_words()
+        self.paper.queue_draw()
+    def show_words(self,step=0):
+        self.page=max(0,self.page+step)
+        for i,b in enumerate(self.wordbuttons):
+            n=self.page*7+i
+            b.set_label(self.words[n] if n<len(self.words) else '')
+            b.set_sensitive(n<len(self.words))
+        self.up.set_sensitive(self.page>0)
+        self.more.set_sensitive(len(self.words)>(self.page+1)*7)
+    def choose_word(self,i):
+        self.output(self.words[self.page*7+i])
+        self.lines.clear()
+        self.read_pen()
+    def stop_record(self):
+        p=self.recording
+        if p is not None:
+            self.recording=None
+            if p.poll() is None:
+                try:os.killpg(p.pid,signal.SIGTERM)
+                except ProcessLookupError:pass
+            p.wait()
+    def speech(self):
+        if self.recording:
+            self.rec_button.set_sensitive(False)
+            self.rec_button.set_label('识别中…')
+            self.recording.stdin.close()
+            return
+        self.rec_text=''
+        self.transcript.set_text('准备中…')
+        self.insert.set_sensitive(False)
+        self.rec_button.set_sensitive(False)
+        self.recording=subprocess.Popen([sys.executable,str(Path(__file__).resolve().with_name('dds_local.py')),'--record'],
+            stdin=subprocess.PIPE,stdout=subprocess.PIPE,start_new_session=True)
+        GLib.io_add_watch(self.recording.stdout,GLib.IO_IN|GLib.IO_HUP,self.received,self.recording)
+    def received(self,io,flag,p):
+        if p is not self.recording:return False
+        text=p.stdout.readline().decode().strip()
+        self.rec_button.set_sensitive(True)
+        if text=='...':
+            self.transcript.set_text('正在听…')
+            self.rec_button.set_label('停止')
+            return True
+        self.stop_record()
+        self.rec_button.set_label('开始听写')
+        self.rec_text='' if text.startswith('!') else text
+        self.transcript.set_text(text.lstrip('!') or '语音引擎不可用')
+        self.insert.set_sensitive(bool(self.rec_text))
+        return False
+    def show_tool(self,box):
+        head=Gtk.Box(spacing=10)
+        head.set_name('strip')
+        head.pack_start(self.icon('back',lambda:self.tool_page(None)),False,False,0)
+        box.pack_start(head,False,False,0)
+        if self.tool=='voice':
+            head.pack_start(Gtk.Label(label='离线语音'),False,False,0)
+            self.transcript=Gtk.Label(label='',wrap=True,max_width_chars=34)
+            self.transcript.set_name('heading')
+            box.pack_start(self.transcript,True,True,0)
+            row=Gtk.Box(spacing=12,homogeneous=True)
+            self.rec_button=self.button('开始听写',self.speech,'active')
+            self.insert=self.button('输入',lambda:(self.output(self.rec_text),self.tool_page(None)))
+            self.insert.set_sensitive(False)
+            for b in (self.rec_button,self.insert):
+                b.set_size_request(-1,88)
+                row.add(b)
+            box.pack_end(row,False,False,0)
+            return
+        from dds_local import Pen
+        if not self.pen:self.pen=Pen()
+        self.wordbuttons=[]
+        for i in range(7):
+            b=self.button('',lambda i=i:self.choose_word(i),'word')
+            self.wordbuttons.append(b)
+            head.pack_start(b,True,True,0)
+        self.up=self.button('‹',lambda:self.show_words(-1),'page')
+        self.more=self.button('›',lambda:self.show_words(1),'page')
+        for b in (self.up,self.more):
+            b.set_size_request(64,-1)
+            head.pack_start(b,False,False,0)
+        self.show_words()
+        row=Gtk.Box(spacing=24,margin=20)
+        self.writing=False
+        self.paper=Gtk.DrawingArea()
+        self.paper.set_size_request(510,510)
+        self.paper.set_valign(Gtk.Align.CENTER)
+        self.paper.connect('draw',self.draw_pen)
+        self.targets.append(self.paper)
+        row.pack_start(self.paper,False,False,0)
+        side=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=14,homogeneous=True,margin=20)
+        for label,cb in [('撤销',lambda:self.read_pen(True)),('清空',lambda:(self.lines.clear(),self.read_pen())),('⌫',lambda:self.chord('BackSpace')),('空格',lambda:self.chord('space')),('回车',lambda:self.chord('Return'))]:
+            side.add(self.button(label,cb))
+        row.pack_start(side,True,True,0)
+        box.pack_start(row,True,True,0)
+    def show_settings(self,box):
+        head=Gtk.Box(spacing=12)
+        head.set_name('strip')
+        head.pack_start(self.icon('back',lambda:self.options(False)),False,False,0)
+        head.pack_start(Gtk.Label(label='键盘设置'),False,False,0)
+        done=self.button('完成',lambda:self.options(False),'active')
+        done.set_size_request(108,50)
+        done.set_margin_top(6)
+        done.set_margin_bottom(6)
+        done.set_margin_end(6)
+        head.pack_end(done,False,False,0)
+        box.pack_start(head,False,False,0)
+        for attr,title,values in [('mode','布局',modes),('theme','主题',styles)]:
+            label=Gtk.Label(label=title,xalign=0,margin_start=12,margin_top=2)
+            label.set_name('heading')
+            box.pack_start(label,False,False,0)
+            line=Gtk.Box(spacing=14,homogeneous=True)
+            box.pack_start(line,True,True,0)
+            for value in values:
+                chosen=value==getattr(self,attr)
+                b=self.button('',lambda a=attr,v=value:self.switch(a,v),'selected' if chosen else 'choice')
+                b.get_accessible().set_name(value)
+                b.remove(b.get_child())
+                group=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,margin=5,spacing=3)
+                art=Gtk.DrawingArea()
+                art.set_size_request(184,86)
+                art.connect('draw',self.preview,attr,value)
+                group.pack_start(art,True,True,0)
+                group.pack_start(Gtk.Label(label=('✓  ' if chosen else '')+value,margin_bottom=1),False,False,0)
+                b.add(group)
+                line.pack_start(b,True,True,0)
+        toggles=Gtk.Box(spacing=10,homogeneous=True)
+        for attr,title in [('mouse','摇杆鼠标'),('dual','双摇杆输入')]:
+            on=getattr(self.sticks,attr)
+            b=self.button(title+('   ● 开' if on else '   ○ 关'),lambda k=attr:self.set_stick(k),'active' if on else 'tool')
+            toggles.add(b)
+        tools=Gtk.Box(spacing=10,homogeneous=True)
+        tools.add(self.button('手写',lambda:self.tool_page('pen')))
+        tools.add(self.button('语音输入',lambda:self.tool_page('voice')))
+        control=self.button('快捷控制',lambda:(self.close(),subprocess.Popen(['dds-control'])),'tool')
+        tools.add(self.button('带壳截图',lambda:(self.close(),subprocess.Popen(['dds-frame']))))
+        tools.add(control)
+        for row in (toggles,tools):
+            row.set_size_request(-1,57)
+            box.pack_start(row,False,False,0)
+    def candidates(self):
+        if not self.win or self.settings or not getattr(self,'slots',None):return
+        texts,prev,nxt=self.panel.data
+        for i,b in enumerate(self.slots):
+            b.set_label(texts[i] if i<len(texts) else '')
+            b.set_sensitive(i<len(texts))
+        self.prev.set_sensitive(prev)
+        self.next.set_sensitive(nxt)
+    def build(self):
+        w=self.win
+        self.keys=[]
+        self.sticks.sync()
+        self.style()
+        if w.get_child():w.get_child().destroy()
+        self.targets=[]
+        self.pad=None
+        box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=9,margin=12)
+        w.add(box)
+        self.slots=[]
+        if self.settings:
+            if self.tool:self.show_tool(box)
+            else:self.show_settings(box)
+            w.show_all()
+            w.move(120,720)
+            return
+        strip=Gtk.Box(spacing=2)
+        strip.set_name('strip')
+        box.pack_start(strip,False,False,0)
+        self.gear=self.icon('gear',self.options)
+        strip.pack_start(self.gear,False,False,0)
+        for i in range(7):
+            b=self.button('',lambda i=i:self.panel.signal('SelectCandidate',i),'word')
+            b.get_child().set_ellipsize(Pango.EllipsizeMode.END)
+            b.set_size_request(72,64)
+            strip.pack_start(b,True,True,0)
+            self.slots.append(b)
+        self.prev=self.button('‹',lambda:self.panel.signal('LookupTablePageUp'),'page')
+        self.next=self.button('›',lambda:self.panel.signal('LookupTablePageDown'),'page')
+        for b in (self.prev,self.next):
+            b.set_size_request(50,60)
+            strip.pack_start(b,False,False,0)
+        self.lang=self.button('中文' if self.im('-n')=='pinyin' else 'EN',self.language,'lang')
+        self.lang.set_size_request(74,48)
+        self.lang.set_margin_top(7)
+        self.lang.set_margin_bottom(7)
+        strip.pack_start(self.lang,False,False,0)
+        strip.pack_start(self.icon('down',self.close),False,False,0)
+        self.candidates()
+        body=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=12)
+        box.pack_start(body,True,True,0)
+        compact=self.mode=='共存'
+        self.key_bottom=462 if compact else 676
+        if self.mode!='触摸板':
+            keys=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=8,homogeneous=True)
+            body.pack_start(keys,True,True,0)
+            rows=[
+              ['Escape']+['F'+str(i) for i in range(1,13)]+['Delete'],
+              ['grave']+list('1234567890')+['minus','equal','BackSpace'],
+              ['Tab']+list('qwertyuiop')+['bracketleft','bracketright','backslash'],
+              ['Caps_Lock']+list('asdfghjkl')+['semicolon','apostrophe','Return'],
+              ['Shift']+list('zxcvbnm')+['comma','period','slash','Up','Shift'],
+              ['ctrl','super','alt','space','Home','End','Left','Down','Right']]
+            labels={'Shift':'⇧','BackSpace':'⌫','Return':'回车','space':'空格','Escape':'Esc','super':'Meta','ctrl':'Ctrl','alt':'Alt','Caps_Lock':'Caps','Tab':'Tab','Delete':'Del','Up':'↑','Down':'↓','Left':'←','Right':'→'}
+            punctuation=['grave',*'1234567890','minus','equal','bracketleft','bracketright','backslash','semicolon','apostrophe','comma','period','slash']
+            labels.update(zip(punctuation,list('~!@#$%^&*()_+{}|:"<>?' if self.shift else "`1234567890-=[]\\;’,./".replace('’',"'"))))
+            for j,names in enumerate(rows):
+                row=Gtk.Box(spacing=7)
+                keys.pack_start(row,True,True,0)
+                for name in names:
+                    active=name in self.mods or (name=='Shift' and self.shift) or name=='Return'
+                    kind='active' if active else ('tool' if name in ('ctrl','super','alt','Shift','Tab','BackSpace','Caps_Lock','Escape','Delete','Home','End') else '')
+                    b=self.button(labels.get(name,name.upper() if len(name)==1 else name),lambda name=name:self.key(name),kind)
+                    self.keys.append(b)
+                    width=45
+                    if name in ('Caps_Lock','Return','BackSpace','Shift','Tab','super'):width+=18
+                    if name=='space':width+=240
+                    b.set_size_request(width,-1)
+                    b.get_child().set_ellipsize(Pango.EllipsizeMode.END)
+                    row.pack_start(b,True,True,0)
+        if self.mode!='键盘':
+            pad=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=9)
+            body.pack_start(pad,not compact,True,0)
+            area=self.pad=Gtk.EventBox()
+            area.set_name('pad')
+            area.set_size_request(-1,206 if compact else -1)
+            area.add_events(Gdk.EventMask.TOUCH_MASK|Gdk.EventMask.BUTTON_RELEASE_MASK)
+            area.connect('touch-event',self.touch)
+            area.connect('button-release-event',lambda _,e:self.pointer.click(3 if e.button==3 else 1) or True)
+            self.targets.append(area)
+            pad.pack_start(area,True,True,0)
+        w.show_all()
+        w.move(120,720)
+    def touch(self,_,e):
+        # Non-DDS fallback via the same gesture recognizer.
+        seq=e.get_event_sequence()
+        if e.type in (Gdk.EventType.TOUCH_BEGIN,Gdk.EventType.TOUCH_UPDATE):
+            self.fingers[seq]=(e.x,e.y)
+        else:self.fingers.pop(seq,None)
+        if self.surface:self.surface.track(self.fingers)
+        return True
+if __name__=='__main__':
+    restore='--restore' in sys.argv
+    if restore and not stick_options()[0]:sys.exit(0)
+    app=Board()
+    app.restore=restore
+    if restore and app.register(None) and app.get_is_remote():sys.exit(0)
+    def shutdown():
+        app.close()
+        app.sticks.disconnect()
+        app.quit()
+        return False
+    for sig in (signal.SIGINT,signal.SIGTERM,signal.SIGHUP):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT,sig,shutdown)
+    sys.exit(app.run([]))

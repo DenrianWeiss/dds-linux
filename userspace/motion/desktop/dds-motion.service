@@ -1,0 +1,12 @@
+[Unit]
+Description=RG DDS SDL2 game motion sensor
+After=dds-hardware.service dds-sensors.service
+Requires=dds-sensors.service
+
+[Service]
+ExecStart=/usr/local/bin/dds-imu --game
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+

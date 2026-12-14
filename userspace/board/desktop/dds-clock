@@ -1,0 +1,98 @@
+#!/usr/bin/python3
+"""Keep Linux UTC relative to the read-only PMK8550 counter. Never program RTC."""
+import argparse, hashlib, json, os, re, subprocess, time
+from pathlib import Path
+
+RTC=Path('/sys/class/rtc/rtc0')
+STATE=Path('/var/lib/dds-clock/anchor.json')
+SYNC=Path('/run/systemd/timesync/synchronized')
+LOW,HIGH=1767225600,4102444800
+YEAR=366*86400
+
+def identity():
+    serial=Path('/sys/devices/soc0/serial_number').read_text().strip()
+    if not serial or not serial.strip('0'):
+        raise ValueError('missing SoC identifier')
+    return hashlib.sha256(('dds-rtc-v1/'+serial).encode()).hexdigest()
+
+def estimate(record,board,counter):
+    if not isinstance(record,dict) or record.get('board')!=board:
+        return None
+    epoch,rtc=record.get('utc'),record.get('counter')
+    if type(epoch)!=int or type(rtc)!=int or not LOW<=epoch<=HIGH or rtc<0:
+        return None
+    elapsed=counter-rtc
+    if not 0<=elapsed<=5*YEAR or epoch+elapsed>HIGH:
+        return None
+    return epoch+elapsed
+
+def host_time():
+    # Only the current kernel's loader marker, never a previous boot or userspace log.
+    try:
+        raw=subprocess.check_output(['journalctl','-q','-b','-k','SYSLOG_IDENTIFIER=DDS',
+            '--grep=^host clock [0-9]{10}$','-n','1','-o','json'],timeout=3,text=True)
+        row=json.loads(raw)
+        match=re.fullmatch('host clock ([0-9]{10})',row['MESSAGE'])
+        if row.get('_TRANSPORT')!='kernel' or not match:
+            return None
+        return int(match[1])+time.clock_gettime(time.CLOCK_BOOTTIME)-int(row['__MONOTONIC_TIMESTAMP'])/1e6
+    except (OSError,ValueError,KeyError,subprocess.SubprocessError):
+        return None
+
+def decide(record,board,counter,now,host,synced,restore):
+    if synced and LOW<=now<=HIGH:
+        return 'ntp',now
+    if host is not None and LOW<=host<=HIGH and abs(host-now)<5:
+        return 'usb',now
+    if restore and host is None:
+        expected=estimate(record,board,counter)
+        if expected is not None and expected>now+1:
+            return 'restore',expected
+    return 'skip',now
+
+def save(board,counter,utc,source):
+    data={'board':board,'counter':counter,'utc':utc,'source':source}
+    tmp=STATE.with_suffix('.tmp')
+    with tmp.open('w') as f:
+        json.dump(data,f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp,STATE)
+    fd=os.open(STATE.parent,os.O_DIRECTORY|os.O_RDONLY)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument('mode',choices=['boot','sync','check'])
+    args=parser.parse_args()
+    if not (RTC/'name').read_text().startswith('rtc-pm8xxx '):
+        print('DDS clock: unrelated RTC, skipped')
+        return
+    board=identity()
+    try:
+        record=json.loads(STATE.read_text())
+    except (OSError,ValueError):
+        record=None
+    synced=SYNC.exists()
+    if args.mode=='sync' and not synced:
+        return
+    host=None if synced else host_time()
+    counter=int((RTC/'since_epoch').read_text())
+    now=int(time.time())
+    expected=estimate(record,board,counter)
+    action,value=decide(record,board,counter,now,host,synced,args.mode=='boot')
+    if args.mode=='check':
+        print('RTC',counter,'projected UTC',expected,'system UTC',now,'reference',action)
+    elif action=='restore':
+        if not SYNC.exists() and value>time.time()+1:
+            time.clock_settime(time.CLOCK_REALTIME,value)
+            print('DDS clock: restored UTC',value)
+    elif action in ('usb','ntp'):
+        save(board,counter,value,action)
+        print('DDS clock: recorded',action,'UTC',value)
+    else:
+        print('DDS clock: no trusted reference or forward adjustment needed')
+
+if __name__=='__main__':
+    main()

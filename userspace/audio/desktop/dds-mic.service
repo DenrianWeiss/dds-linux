@@ -1,0 +1,22 @@
+[Unit]
+Description=RG DDS on-demand desktop microphone
+After=dds-hardware.service dds-pd.service
+ConditionPathExists=/dev/aud_pasthru_adsp
+
+[Service]
+Group=audio
+LimitRTPRIO=12
+BindReadOnlyPaths=/proc:/opt/dds-agm/proc
+BindPaths=/sys/kernel/snd_card/card_state:/opt/dds-agm/sys/kernel/snd_card/card_state
+BindPaths=/dev/snd:/opt/dds-agm/dev/snd /dev/dma_heap:/opt/dds-agm/dev/dma_heap
+BindPaths=/dev/aud_pasthru_adsp:/opt/dds-agm/dev/aud_pasthru_adsp /dev/msm_audio_ion:/opt/dds-agm/dev/msm_audio_ion /dev/msm_audio_ion_cma:/opt/dds-agm/dev/msm_audio_ion_cma
+BindPaths=/dev/null:/opt/dds-agm/dev/null /dev/urandom:/opt/dds-agm/dev/urandom /dev/zero:/opt/dds-agm/dev/zero
+NoNewPrivileges=true
+ProtectHome=false
+CapabilityBoundingSet=CAP_SYS_CHROOT CAP_SETUID CAP_SETGID CAP_KILL
+Type=simple
+ExecStart=/usr/local/sbin/dds-mic-check --live
+RuntimeMaxSec=3610
+KillMode=mixed
+TimeoutStopSec=4
+LimitCORE=0

@@ -1,0 +1,25 @@
+#!/bin/bash
+set -eo pipefail
+if (( $# == 0 || EUID == 0 )); then
+    echo '请在桌面终端执行 dds-motion 游戏命令 [参数...]' >&2
+    exit 2
+fi
+exec 9>"${XDG_RUNTIME_DIR:?}/dds-motion.lock"
+flock -n 9 || { echo '已有游戏使用体感控制' >&2; exit 1; }
+ready() {
+    local path
+    for path in /sys/class/input/event*; do
+        if [[ -r "$path/device/name" && $(<"$path/device/name") == 'RG DDS SC7U22 Game' && -r /dev/input/${path##*/} ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+systemctl --no-ask-password start dds-motion.service
+trap 'systemctl --no-ask-password stop dds-motion.service || echo "请手动停止 dds-motion.service" >&2' EXIT
+for i in {1..100}; do ready && break; sleep .1; done
+ready || { echo '体感传感器未就绪' >&2; exit 1; }
+if [[ $SDL_GAMECONTROLLERCONFIG != *03009b4d4b4800000111000000010000* ]]; then
+    . /etc/X11/Xsession.d/49dds-pad
+fi
+LD_LIBRARY_PATH="/usr/local/lib/dds-motion${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$@" 9>&-

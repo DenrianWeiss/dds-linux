@@ -1,0 +1,224 @@
+#!/usr/bin/python3
+"""Local, user-initiated screenshots and silent video for the DDS internal panels."""
+import os,sys,subprocess,shutil,tempfile,time,signal,runpy,re
+from pathlib import Path
+from datetime import datetime
+import gi
+gi.require_version('Gtk','3.0')
+gi.require_version('Gdk','3.0')
+from gi.repository import Gio,GLib,Gdk,Gtk
+
+regions={'上屏':(0,0,1200,720),'下屏':(120,720,960,720),'双屏':(0,0,1200,1440)}
+minimum=128*1024*1024
+active=runpy.run_path('/usr/local/bin/dds-map')['active']
+
+def layout(text):
+    outputs={}
+    for name,w,h,x,y in re.findall(r'^(\S+) connected (?:primary )?(\d+)x(\d+)\+(\d+)\+(\d+)',text,re.M):
+        outputs[name]=tuple(map(int,(x,y,w,h)))
+    if outputs.get('DSI-1')!=regions['上屏'] or outputs.get('DSI-2')!=regions['下屏']:return False
+    return all(name in ('DSI-1','DSI-2') or x>=1200 or y>=1440
+               for name,(x,y,w,h) in outputs.items())
+
+def ready():
+    return active() and layout(subprocess.check_output(['xrandr','--current'],text=True,timeout=2))
+
+def command(scope,video,output,seconds):
+    x,y,w,h=regions[scope]
+    args=['/usr/bin/setpriv','--pdeathsig','TERM','--','/usr/bin/ffmpeg','-hide_banner','-loglevel','error','-y','-filter_threads','2',
+          '-f','x11grab','-draw_mouse','0','-framerate','24','-probesize','32','-analyzeduration','1',
+          '-video_size',f'{w}x{h}','-i',f'{os.environ["DISPLAY"]}+{x},{y}','-an']
+    if scope=='双屏':
+        args+=['-vf','drawbox=0:720:120:720:black:t=fill,drawbox=1080:720:120:720:black:t=fill']
+    if video:
+        args+=['-c:v','libx264','-threads','4','-preset','ultrafast','-crf','23',
+               '-pix_fmt','yuv420p','-g','48','-movflags','+frag_keyframe+empty_moov',
+               '-t',str(seconds)]
+    else:args+=['-frames:v','1','-update','1','-c:v','png']
+    return args+[str(output)]
+
+def start(scope,video,folder,seconds):
+    folder.mkdir(mode=0o700,parents=True,exist_ok=True)
+    if shutil.disk_usage(folder).free<minimum:raise RuntimeError('空间不足，请至少保留 128 MiB')
+    fd,path=tempfile.mkstemp(prefix=datetime.now().strftime('DDS-%Y%m%d-%H%M%S-')+scope+'-',
+                             suffix='.mp4' if video else '.png',dir=folder)
+    os.close(fd)
+    path=Path(path)
+    try:
+        proc=subprocess.Popen(command(scope,video,path,seconds),stdin=subprocess.PIPE)
+    except OSError:
+        path.unlink()
+        raise
+    return proc,path
+
+def stop(p):
+    if p.poll() is None:
+        try:
+            p.stdin.write(b'q')
+            p.stdin.flush()
+        except OSError:pass
+        try:p.wait(6)
+        except subprocess.TimeoutExpired:
+            p.terminate()
+            try:p.wait(3)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+    p.stdin.close()
+    return p.returncode
+
+def valid(path):
+    if not path.exists():return False
+    if not path.stat().st_size:
+        path.unlink()
+        return False
+    try:
+        out=subprocess.check_output(['ffprobe','-v','error','-select_streams','v:0',
+            '-show_entries','stream=codec_name','-of','csv=p=0',str(path)],timeout=3,text=True)
+        return out.strip() in ('png','h264')
+    except (OSError,subprocess.SubprocessError):return False
+
+class Capture(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id='org.dds.Capture')
+        self.proc=None
+        self.timer=0
+        self.pending=False
+        self.started=0
+        self.win=None
+        self.tray=None
+    def do_activate(self):
+        if self.win:
+            self.win.present()
+            return
+        w=self.win=Gtk.ApplicationWindow(application=self,title='RG DDS · 截图与录屏')
+        w.set_resizable(False)
+        w.set_keep_above(True)
+        w.connect('delete-event',self.close)
+        w.connect('key-press-event',lambda w,e:w.close() if e.keyval==Gdk.KEY_Escape else False)
+        box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,margin=20,spacing=15)
+        w.add(box)
+        self.info=Gtk.Label(label='请选择采集范围。通知和窗口内容会进入画面。')
+        self.info.set_line_wrap(True)
+        self.info.set_max_width_chars(48)
+        box.add(self.info)
+        self.options=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=12)
+        box.add(self.options)
+        def row():
+            r=Gtk.Box(spacing=8,homogeneous=True)
+            self.options.add(r)
+            return r
+        scopes=row()
+        self.choices=[]
+        for name in regions:
+            b=Gtk.RadioButton.new_with_label_from_widget(self.choices[0] if self.choices else None,name)
+            b.set_mode(False)
+            b.set_size_request(150,48)
+            scopes.add(b)
+            self.choices.append(b)
+        self.options.add(Gtk.Label(label='3 秒后开始。录屏无声，重新打开此面板可提前停止。'))
+        r=row()
+        r.add(Gtk.Label(label='自动停止'))
+        self.limit=Gtk.ComboBoxText()
+        for n in (15,30,60,180,300,600):self.limit.append(str(n),str(n)+' 秒')
+        self.limit.set_active_id('60')
+        self.limit.set_size_request(-1,44)
+        r.add(self.limit)
+        r=row()
+        for label,video in [('截图 PNG',False),('录屏 MP4',True)]:
+            b=Gtk.Button(label=label)
+            b.set_size_request(-1,52)
+            b.connect('clicked',self.begin,video)
+            r.add(b)
+        self.end=Gtk.Button(label='关闭')
+        self.end.set_size_request(-1,48)
+        self.end.connect('clicked',lambda *_:self.close())
+        box.add(self.end)
+        w.show_all()
+        self.present_panel()
+    def present_panel(self):
+        self.win.show()
+        self.win.present()
+        w,h=self.win.get_size()
+        self.win.move(120+(960-w)//2,720+(720-h)//2)
+    def close(self,*_):
+        if self.proc or self.pending:
+            self.finish('已取消' if self.pending else '手动停止')
+            return True
+        self.quit()
+        return True
+    def begin(self,button,video):
+        if self.proc or self.pending:return
+        self.scope=next(b.get_label() for b in self.choices if b.get_active())
+        self.seconds=int(self.limit.get_active_id())
+        self.video=video
+        self.options.hide()
+        self.end.set_label('取消')
+        self.pending=True
+        self.started=time.monotonic()
+        self.timer=GLib.timeout_add(250,self.tick)
+        self.tick()
+    def tick(self):
+        elapsed=time.monotonic()-self.started
+        try:
+            if self.pending:
+                if elapsed<2.6:
+                    self.info.set_text(f'{self.scope} · {3-int(elapsed)} 秒后开始')
+                    return True
+                self.win.hide()
+                Gdk.Display.get_default().sync()
+                if elapsed<3:return True
+                if not ready():raise RuntimeError('请保持双屏点亮、解锁，并使用默认双屏布局')
+                folder=Path.home()/('Videos' if self.video else 'Pictures')/'DDS'
+                self.proc,self.path=start(self.scope,self.video,folder,self.seconds)
+                self.pending=False
+                self.started=time.monotonic()
+                self.info.set_text('正在录屏…' if self.video else '正在截图…')
+                self.end.set_label('停止并保存')
+                if self.video:
+                    self.tray=Gtk.StatusIcon.new_from_icon_name('media-record')
+                    self.tray.set_tooltip_text('RG DDS · 录屏中，点击停止并保存')
+                    self.tray.connect('activate',lambda *_:self.close())
+                    self.tray.set_visible(True)
+                return True
+            if self.proc.poll() is not None:
+                self.finish('已完成')
+                return False
+            if elapsed>self.seconds+2 or (not self.video and elapsed>10):
+                self.finish('到达时间限制')
+                return False
+            if not ready() or shutil.disk_usage(self.path.parent).free<minimum:
+                self.finish('会话、屏幕或可用空间变化，已停止')
+                return False
+            if self.video:
+                self.info.set_text(f'{self.scope} · 录屏中 · {int(elapsed)} / {self.seconds} 秒')
+            return True
+        except (OSError,subprocess.SubprocessError,RuntimeError,GLib.Error) as exc:
+            self.finish(str(exc))
+            return False
+    def finish(self,reason):
+        if self.tray:
+            self.tray.set_visible(False)
+            self.tray=None
+        if self.timer:GLib.source_remove(self.timer)
+        self.timer=0
+        self.pending=False
+        if self.proc:
+            code=stop(self.proc)
+            self.proc=None
+            if valid(self.path):
+                reason+=('，请检查文件' if code else '')+'\n'+str(self.path)
+            else:reason='未能生成有效文件，请检查空间和显示状态'
+        self.info.set_text(reason)
+        self.options.show()
+        self.end.set_label('关闭')
+        self.present_panel()
+    def do_shutdown(self):
+        if self.proc:stop(self.proc)
+        Gtk.Application.do_shutdown(self)
+
+if __name__=='__main__':
+    app=Capture()
+    for sig in (signal.SIGINT,signal.SIGTERM,signal.SIGHUP):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT,sig,lambda:app.quit() or False)
+    sys.exit(app.run([]))

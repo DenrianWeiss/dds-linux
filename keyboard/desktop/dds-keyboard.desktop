@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=DDS Keyboard
+Name[zh_CN]=下屏键盘和触摸板
+Type=Application
+Exec=dds-keyboard
+Icon=input-keyboard
+Categories=Utility;Accessibility;

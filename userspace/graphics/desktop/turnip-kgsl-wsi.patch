@@ -1,0 +1,20 @@
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -1776,6 +1776,17 @@
+ wsi_select_host_memory_type(const struct wsi_device *wsi,
+                             uint32_t type_bits)
+ {
++   /* RG DDS: xcb_put_image reads back this allocation on the CPU.
++    * Avoid reading KGSL write-combined memory if IO-coherent RAM is available. */
++   if (wsi->sw) {
++      const VkMemoryPropertyFlags wanted = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                                           VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
++                                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++      u_foreach_bit(t, type_bits) {
++         if ((wsi->memory_props.memoryTypes[t].propertyFlags & wanted) == wanted)
++            return t;
++      }
++   }
+    return wsi_select_memory_type(wsi, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                  0 /* deny_props */, type_bits);
+ }

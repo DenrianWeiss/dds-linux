@@ -1,0 +1,43 @@
+#!/usr/bin/python3
+"""Record one stationary, buttons-up baseline for the SDL path only."""
+import json,math,os,statistics,subprocess,tempfile
+from pathlib import Path
+
+def baseline(lines):
+    groups={'accel':[], 'gyro':[]}
+    for line in lines:
+        name,*v=line.split()
+        if name not in groups or len(v)!=3:
+            raise ValueError('invalid IMU sample')
+        xyz=tuple(map(float,v))
+        if not all(math.isfinite(x) for x in xyz):
+            raise ValueError('invalid IMU sample')
+        groups[name].append(xyz)
+    result={}
+    for name,items in groups.items():
+        if len(items)<125:
+            raise ValueError('样本不足')
+        axes=list(zip(*items[25:]))
+        if max(map(statistics.pstdev,axes))>(.08 if name=='accel' else .012):
+            raise ValueError('掌机正在移动，请放稳再校准')
+        result[name]=[round(statistics.mean(a),6) for a in axes]
+    x,y,z=result['accel']
+    if math.hypot(x,y)>4 or not 7.5<z<12.5 or math.hypot(*result['gyro'])>.06:
+        raise ValueError('请将掌机按键朝上平放')
+    result['accel'][2]=round(z-9.80665,6)
+    return result
+
+if __name__=='__main__':
+    if os.geteuid():
+        raise SystemExit('请在按键朝上、平放掌机后执行 sudo dds-motion-level')
+    print('请保持掌机平放，采集静止零点…',flush=True)
+    lines=subprocess.check_output(['/usr/local/bin/dds-imu','--samples','175'],text=True,timeout=15)
+    try:
+        values=baseline(lines.splitlines())
+    except ValueError as e:
+        raise SystemExit(str(e))
+    with tempfile.NamedTemporaryFile(mode='w',dir='/etc',delete=False) as tmp:
+        json.dump(values,tmp)
+        tmp.write('\n')
+    os.replace(tmp.name,'/etc/dds-motion-level.json')
+    print('校准完成，下次启动体感游戏时生效')

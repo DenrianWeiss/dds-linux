@@ -1,0 +1,2 @@
+KERNEL=="kgsl-3d0", GROUP="render", MODE="0660"
+SUBSYSTEM=="dma_heap", KERNEL=="system", GROUP="render", MODE="0660"

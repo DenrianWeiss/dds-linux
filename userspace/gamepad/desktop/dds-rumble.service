@@ -1,0 +1,14 @@
+[Unit]
+Description=RG DDS optional gamepad with rumble
+After=dds-pad.service
+ConditionPathExists=/sys/class/leds/aw_vibrator/activate
+
+[Service]
+ExecStart=/usr/local/sbin/dds-rumble
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

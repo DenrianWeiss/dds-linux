@@ -1,0 +1,5 @@
+{
+  "top": "", "bottom": "",
+  "top_rotation": "", "bottom_rotation": "",
+  "touch": {"input/ts": "top", "fts_ts_7411": "top", "input/ts-sec": "bottom"}
+}

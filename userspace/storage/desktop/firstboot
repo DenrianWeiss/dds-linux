@@ -1,0 +1,24 @@
+#!/bin/bash
+set -eu
+cd /usr/local/lib/dds
+if [[ ${1-} == client ]]; then
+    /usr/local/bin/dds-layout
+    xset s off || true
+    xset -dpms || true
+    exec /usr/bin/python3 -B setup.py client
+fi
+if ! /usr/bin/python3 -B setup.py probe; then
+    echo "DDS: setup skipped for transient or unsupported storage"
+    exit 0
+fi
+export XAUTHORITY=/run/dds-setup/auth
+touch "$XAUTHORITY"
+printf 'add :0 . %s\n' "$(mcookie)" | xauth -q
+chown root:lightdm /run/dds-setup "$XAUTHORITY"
+chmod 750 /run/dds-setup
+chmod 640 "$XAUTHORITY"
+xinit /usr/local/lib/dds/firstboot client -- /usr/local/bin/dds-xorg :0 vt7 -nolisten tcp -auth "$XAUTHORITY" -noreset
+if test -e /run/dds-setup/reboot; then
+    sync
+    systemctl reboot --no-block
+fi

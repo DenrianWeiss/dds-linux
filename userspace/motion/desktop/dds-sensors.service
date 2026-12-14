@@ -1,0 +1,17 @@
+[Unit]
+Description=RG DDS sensor DSP listener
+After=local-fs.target dds-pd.service
+ConditionPathExists=/dev/adsprpc-smd
+ConditionPathExists=/opt/dds-sensors/vendor/bin/sscrpcd
+
+[Service]
+RootDirectory=/opt/dds-sensors
+Environment=LD_LIBRARY_PATH=/vendor/lib64:/system/lib64
+Environment="ADSP_LIBRARY_PATH=/vendor/dsp;/dsp"
+BindReadOnlyPaths=/usr/lib/firmware/adsp:/vendor/dsp /usr/lib/firmware/adsp:/dsp
+BindReadOnlyPaths=/proc:/proc /sys:/sys
+BindPaths=/dev/adsprpc-smd -/dev/adsprpc-smd-secure /dev/dma_heap /dev/null /dev/urandom
+ExecStart=/vendor/bin/sscrpcd sensorspd
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectHome=true

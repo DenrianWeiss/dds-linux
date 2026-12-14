@@ -1,0 +1,124 @@
+#!/usr/bin/python3
+"""Toggle a click-through performance strip on either internal X11 panel."""
+from pathlib import Path
+import runpy
+import time
+import sys
+
+
+def number(path):
+    try:
+        return int(Path(path).read_text().strip().rstrip('%').strip())
+    except (ValueError,OSError):
+        return None
+
+
+def cpu():
+    fields=list(map(int,Path('/proc/stat').read_text().splitlines()[0].split()[1:9]))
+    return sum(fields),fields[3]+fields[4]
+
+
+def usage(old,new):
+    total=new[0]-old[0]
+    idle=new[1]-old[1]
+    if total<=0 or idle<0: return None
+    return max(0,min(100,round(100*(1-idle/total))))
+
+
+def rpm():
+    try:
+        stamp,value=Path('/run/dds-fan-rpm').read_text().split()
+        if 0<=time.monotonic()-float(stamp)<40 and int(value)>=0:
+            return int(value)
+    except (ValueError,OSError):
+        pass
+
+
+def telemetry(previous):
+    now=cpu()
+    used=usage(previous,now)
+    gpu=number('/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage')
+    freq=number('/sys/class/kgsl/kgsl-3d0/gpuclk')
+    mem={v[0]:int(v[1]) for v in (line.split() for line in Path('/proc/meminfo').read_text().splitlines())}
+    ram=(mem['MemTotal:']-mem['MemAvailable:'])/1048576
+    temps=[]
+    for f in Path('/sys/class/thermal').glob('thermal_zone*/type'):
+        try:
+            if f.read_text().startswith(('cpu-','cpuss-','gpuss-')):
+                temp=number(f.with_name('temp'))
+                if temp and 0<temp<160000:
+                    temps.append(temp)
+        except OSError:
+            pass
+    fan=rpm()
+    def fmt(n,unit): return str(n)+unit if n is not None else '—'
+    items=['CPU '+fmt(used,'%'),'GPU '+fmt(gpu,'%')+(' '+fmt(round(freq/1e6),' MHz') if freq else ''),
+           f'RAM {ram:.1f} GiB','芯片 '+fmt(round(max(temps)/1000) if temps else None,'°C'),
+           '风扇 '+fmt(fan,' RPM')]
+    return now,'    '.join(items)
+
+
+def main():
+    import cairo,gi
+    gi.require_version('Gtk','3.0')
+    from gi.repository import Gtk,Gdk,GLib,Gio
+    class Strip(Gtk.Application):
+        window=None
+        def do_command_line(self,request):
+            args=request.get_arguments()[1:]
+            if args not in ([],['--off'],['--top'],['--bottom']):
+                return 2
+            if args==['--off'] or (self.window and not args):
+                self.quit()
+                return 0
+            self.top=args==['--top']
+            if self.window:
+                self.position()
+                return 0
+            self.hold()
+            self.previous=cpu()
+            self.window=win=Gtk.Window(type=Gtk.WindowType.POPUP)
+            win.set_title('RG DDS · 性能浮窗')
+            win.set_accept_focus(False)
+            win.set_focus_on_map(False)
+            win.set_keep_above(True)
+            win.set_resizable(False)
+            self.label=label=Gtk.Label()
+            label.set_size_request(710,36)
+            win.add(label)
+            css=Gtk.CssProvider()
+            css.load_from_data(b'label {background-color:#112138; color:#baf6e0; font: bold 16px "Noto Sans CJK SC"; padding: 3px 12px;}')
+            label.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            self.position()
+            self.update()
+            win.show_all()
+            win.get_window().input_shape_combine_region(cairo.Region(),0,0)
+            win.get_window().set_pass_through(True)
+            self.position()
+            Gdk.Screen.get_default().connect('monitors-changed',lambda *_:GLib.idle_add(self.position))
+            GLib.timeout_add_seconds(1,self.update)
+            return 0
+        def position(self):
+            panels=runpy.run_path('/usr/local/bin/dds-move')['panels']()
+            if not panels:
+                d=Gdk.Display.get_default()
+                panels=[tuple(getattr(r,k) for k in ('x','y','width','height'))
+                        for r in (d.get_monitor(i).get_geometry() for i in range(d.get_n_monitors()))]
+            x,y,w,h=sorted(panels,key=lambda box:box[1])[0 if self.top else -1]
+            self.window.move(x+(w-self.window.get_size()[0])//2,y+(36 if self.top else 8))
+            return False
+        def update(self):
+            if number('/sys/class/backlight/panel0-backlight/brightness')==0:
+                self.previous=cpu()
+                return True
+            try:
+                self.previous,text=telemetry(self.previous)
+                self.label.set_text(text)
+            except (OSError,ValueError,KeyError):
+                self.label.set_text('等待设备状态…')
+            return True
+    return Strip(application_id='org.dds.PerformanceStrip',flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE).run(sys.argv)
+
+
+if __name__=='__main__':
+    sys.exit(main())

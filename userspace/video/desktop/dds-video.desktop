@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=DDS Video
+Name[zh_CN]=DDS 视频播放
+GenericName=Video Player
+Icon=multimedia-video-player
+Exec=/usr/local/bin/dds-video %f
+TryExec=/usr/local/bin/dds-video
+NoDisplay=true
+Terminal=false
+Categories=AudioVideo;Video;Player;
+MimeType=video/mp4;video/x-matroska;video/mp2t;video/quicktime;

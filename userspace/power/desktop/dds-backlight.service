@@ -1,0 +1,14 @@
+[Unit]
+Description=RG DDS power key and lid backlight
+After=dds-hardware.service dds-pad.service
+After=systemd-backlight@backlight:panel0-backlight.service systemd-backlight@backlight:panel1-backlight.service
+ConditionPathExists=/sys/class/backlight/panel0-backlight
+
+[Service]
+ExecStart=/usr/local/sbin/dds-backlight
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

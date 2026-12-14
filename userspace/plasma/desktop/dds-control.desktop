@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=RG DDS Quick Controls
+Name[zh_CN]=掌机快捷控制
+Exec=/usr/local/bin/dds-control
+Icon=preferences-system
+Categories=Settings;HardwareSettings;

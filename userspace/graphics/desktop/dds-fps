@@ -1,0 +1,10 @@
+#!/bin/sh
+# Zink uses the same Vulkan presentation path as native Turnip clients.
+set -eu
+if [ "$#" = 0 ]; then
+    echo '用法  dds-fps 程序 [参数...]' >&2
+    exit 2
+fi
+export MANGOHUD=1
+export MANGOHUD_CONFIG="${MANGOHUD_CONFIG:-fps_only,position=top-right,font_size=22,background_alpha=0.75}"
+exec /usr/local/bin/dds-gpu "$@"

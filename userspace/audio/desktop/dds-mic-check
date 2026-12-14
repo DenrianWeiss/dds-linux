@@ -1,0 +1,100 @@
+#!/usr/bin/python3
+"""On-demand hardware microphone, two-second meter or synthetic PipeWire test."""
+import sys, signal, pwd, fcntl
+import array, os, re, resource, select, subprocess, time
+from contextlib import ExitStack
+
+controls=[('TX DEC2 MUX','SWR_MIC'),('TX SMIC MUX2','SWR_MIC4'),
+          ('TX_AIF1_CAP Mixer DEC2','1'),('ADC1 ChMap','SWRM_TX2_CH1'),
+          ('ADC1 MUX','CH1_AMIC1'),('TX0 MODE','ADC_LP'),
+          ('ADC1_MIXER Switch','1'),('AMIC1_MIXER Switch','1'),
+          ('ADC1 Volume','18'),('TX_DEC2 Volume','92')]
+
+def set_ctl(key,value):
+    subprocess.run(['amixer','-q','-c0','cset','name='+key,value],check=True)
+
+def enter():
+    os.chroot('/opt/dds-agm')
+    os.chdir('/')
+
+def stop(proc):
+    if proc.poll() is None: proc.terminate()
+    try: proc.wait(.5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+def source():
+    acc=pwd.getpwnam('dds')
+    return subprocess.Popen(['pw-cat','--raw','--playback','--target','0',
+        '--rate','48000','--channels','1','--channel-map','MONO','--format','s16',
+        '-P','{ media.class = Audio/Source node.name = dds_mic node.description = RG-DDS-Mic node.virtual = true }','-'],
+        user=acc.pw_uid,group=acc.pw_gid,extra_groups=[],stdin=subprocess.PIPE,
+        env={'HOME':acc.pw_dir,'XDG_RUNTIME_DIR':'/run/user/'+str(acc.pw_uid),'PATH':'/usr/bin:/bin'})
+
+def feed(sink,block):
+    # A suspended PipeWire source stops reading. Never queue an unbounded
+    # backlog or wait on an application while the user is trying to stop.
+    try: os.write(sink.stdin.fileno(),block)
+    except BlockingIOError: pass
+
+def end(*_):
+    raise SystemExit
+
+def level(live=False,simulate=False):
+    resource.setrlimit(resource.RLIMIT_CORE,(0,0))
+    with ExitStack() as stack:
+        lock=stack.enter_context(open('/run/dds-mic.lock','a'))
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        if live or simulate:
+            sink=source()
+            stack.callback(stop,sink)
+            os.set_blocking(sink.stdin.fileno(),False)
+            if simulate:
+                for _ in range(200):
+                    feed(sink,bytes(960))
+                    time.sleep(.01)
+                return
+        for key,value in controls:
+            desc=subprocess.check_output(['amixer','-c0','cget','name='+key],text=True)
+            old=re.search(r': values=([^\s]+)',desc).group(1)
+            stack.callback(set_ctl,key,old)
+            set_ctl(key,value)
+        r,w=os.pipe()
+        stack.callback(os.close,r)
+        try:
+            proc=subprocess.Popen(['/vendor/bin/agmcap',f'/proc/self/fd/{w}','-D','100','-d','101',
+                '-r','48000','-b','16','-c','1','-T','3600' if live else '2','-i','CODEC_DMA-LPAIF_RXTX-TX-3',
+                '-dkv','0xA3000004','-dppkv','0','-ikv','0','-skv','0xB1000009'],
+                pass_fds=(w,),preexec_fn=enter,env={'LD_LIBRARY_PATH':'/vendor/lib64:/system/lib64',
+                'LD_PRELOAD':'/vendor/lib64/agm-init.so'},stdout=subprocess.DEVNULL)
+        finally:
+            os.close(w)
+        deadline=time.monotonic()+(3600 if live else 3)
+        skip=44
+        count=peak=0
+        try:
+            while time.monotonic()<deadline and (live or count<96000):
+                if live and sink.poll() is not None: break
+                if not select.select([r],[],[],.1)[0]:continue
+                block=os.read(r,8192)
+                if not block:break
+                if skip:
+                    skip,block=max(0,skip-len(block)),block[skip:]
+                if not block: continue
+                if live:
+                    feed(sink,block)
+                    continue
+                buf=array.array('h',block[:2*(96000-count)])
+                peak=max(peak,max(map(abs,buf)))
+                count+=len(buf)
+        finally:
+            stop(proc)
+        if live: return
+        print('samples',count,'peak',peak,'signal',bool(peak),flush=True)
+        if count<90000 or not peak:raise SystemExit(1)
+
+if __name__=='__main__':
+    for sig in (signal.SIGINT,signal.SIGTERM,signal.SIGHUP):signal.signal(sig,end)
+    if sys.argv[1:] not in ([],['--live'],['--simulate']): raise SystemExit(2)
+    level('--live' in sys.argv,'--simulate' in sys.argv)

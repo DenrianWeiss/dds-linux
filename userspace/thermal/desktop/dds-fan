@@ -1,0 +1,204 @@
+#!/usr/bin/python3
+"""RG DDS GPIO PWM fan. Keep the vendor clock and period intact."""
+from pathlib import Path
+import time
+
+pwm=Path('/sys/class/gpio_pwm')
+# Millidegrees Celsius, vendor duty (0..255). Empirical development curve.
+levels=[(0,85),(52000,128),(62000,165),(70000,205),(79000,252)]
+
+def choose(temp,old):
+    if temp is None: return 252
+    target=85
+    for threshold,duty in levels:
+        if temp>=threshold or (old>=duty and temp>=threshold-4000):
+            target=duty
+    return target
+
+def number(p):
+    try:return int(p.read_text().strip())
+    except (OSError,ValueError):return None
+
+# AnbernicControl z5/c, 40..95 C at 5 C intervals.
+defaults=((0,0,10,15,20,25,30,40,50,60,70,80),
+          (25,30,35,45,55,65,75,80,85,90,95,100),
+          (50,55,65,75,80,85,90,95,100,100,100,100))
+names=('自动','轻载','均衡','强冷','固定')
+config=Path('/var/lib/dds-fan/curve')
+baseline=(0,50,*sum(defaults,()))
+
+def settings():
+    try:
+        with config.open('rb') as f:
+            data=f.read(257)
+        if len(data)<=256:
+            v=tuple(map(int,data.split()))
+            if len(v)==38 and 0<=v[0]<5 and all(0<=i<=100 for i in v):
+                return v
+    except (ValueError,OSError):
+        pass
+    return baseline
+
+def request(temp,v):
+    mode,fixed=v[:2]
+    if not mode or temp is None:return 0
+    if mode==4:return (fixed*255+50)//100
+    if temp<=40000:return 0
+    index,rem=divmod(min(temp,95000)-40000,5000)
+    start=2+(mode-1)*12
+    a=v[start+index]
+    b=v[start+min(index+1,11)]
+    return ((a*(5000-rem)+b*rem)*255+250000)//500000
+
+def resolve(temp,old,v,misses=0):
+    if misses>=3:return 252
+    return max(choose(temp,old),min(252,request(temp,v)))
+
+def editor():
+    import gi
+    gi.require_version('Gtk','3.0')
+    from gi.repository import Gtk,Gdk,GLib
+    app=Gtk.Application(application_id='org.dds.FanCurve')
+    def open_window(app):
+        if app.get_active_window():
+            app.get_active_window().present()
+            return
+        values=list(settings())
+        win=Gtk.ApplicationWindow(application=app,title='RG DDS · 风扇曲线')
+        win.set_resizable(False)
+        win.connect('key-press-event',lambda w,e:w.close() if e.keyval==Gdk.KEY_Escape else False)
+        box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=12,margin=20)
+        win.add(box)
+        def row():
+            r=Gtk.Box(spacing=8,homogeneous=True)
+            box.add(r)
+            return r
+        modes=row()
+        buttons=[]
+        status=Gtk.Label()
+        box.add(status)
+        graph=row()
+        bars=[]
+        def slider(vertical):
+            s=Gtk.Scale.new_with_range(Gtk.Orientation.VERTICAL if vertical else Gtk.Orientation.HORIZONTAL,0,100,1)
+            s.set_inverted(vertical)
+            s.set_digits(0)
+            s.set_size_request(55,222 if vertical else 56)
+            return s
+        def update(scale,i):
+            m=values[0]
+            if 1<=m<=3:values[2+(m-1)*12+i]=int(scale.get_value())
+        for i in range(12):
+            col=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=6)
+            graph.add(col)
+            s=slider(True)
+            s.connect('value-changed',update,i)
+            col.add(s)
+            bars.append(s)
+            col.add(Gtk.Label(label=f'{40+i*5}°'))
+        fixed=slider(False)
+        fixed.connect('value-changed',lambda s:values.__setitem__(1,int(s.get_value())))
+        fixed.set_value(values[1])
+        box.add(fixed)
+        box.add(Gtk.Label(label='上方数值为请求占空比 (%)，下方为温度 (°C)。实际输出受自动散热下限保护。'))
+        def select(button,i):
+            if not button.get_active():return
+            values[0]=i
+            graph.set_sensitive(1<=i<=3)
+            fixed.set_sensitive(i==4)
+            for j,s in enumerate(bars):
+                s.set_value(values[2+12*(i-1)+j] if 1<=i<=3 else
+                            values[1] if i==4 else round(choose(40000+5000*j,0)*100/255))
+        for i,label in enumerate(names):
+            b=Gtk.RadioButton.new_with_label_from_widget(buttons[0] if buttons else None,label)
+            b.set_mode(False)
+            b.set_size_request(-1,48)
+            modes.add(b)
+            buttons.append(b)
+            b.connect('toggled',select,i)
+        buttons[values[0]].set_active(True)
+        select(buttons[values[0]],values[0])
+        def refresh():
+            duty=number(pwm/'duty')
+            current=settings()[0]
+            status.set_text(f'已保存 · {names[current]}    当前 PWM {duty*100/255:.0f}%' if duty is not None else '未检测到风扇')
+            if values[0]==4:
+                for s in bars:s.set_value(values[1])
+            return True
+        refresh()
+        timer=GLib.timeout_add_seconds(1,refresh)
+        win.connect('destroy',lambda *_:GLib.source_remove(timer))
+        def reset(*_):
+            i=values[0]
+            if 1<=i<=3:
+                for s,x in zip(bars,defaults[i-1]):s.set_value(x)
+            elif i==4:fixed.set_value(50)
+        def apply(*_):
+            try:
+                import fcntl,os
+                data=(' '.join(map(str,values))+'\n').encode()
+                with config.open('r+b',buffering=0) as f:
+                    fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    f.write(data)
+                    f.truncate()
+                    os.fsync(f.fileno())
+                if settings()!=tuple(values):raise OSError()
+                win.close()
+            except OSError:
+                dialog=Gtk.MessageDialog(transient_for=win,modal=True,buttons=Gtk.ButtonsType.OK,text='未能保存风扇设置')
+                dialog.run()
+                dialog.destroy()
+        actions=row()
+        for label,cb in [('恢复当前预设',reset),('取消',lambda *_:win.close()),('保存并应用',apply)]:
+            b=Gtk.Button(label=label)
+            b.set_size_request(-1,48)
+            b.connect('clicked',cb)
+            actions.add(b)
+        win.show_all()
+        d=Gdk.Display.get_default()
+        g=max((d.get_monitor(i).get_geometry() for i in range(d.get_n_monitors())),key=lambda g:g.y)
+        w,h=win.get_size()
+        win.move(g.x+(g.width-w)//2,g.y+(g.height-h)//2)
+    app.connect('activate',open_window)
+    return app.run([])
+
+def main():
+    zones=[]
+    for p in Path('/sys/class/thermal').glob('thermal_zone*'):
+        if (p/'type').read_text().startswith(('cpu-','cpuss-','gpuss-')):
+            zones.append(p/'temp')
+    duty=pwm/'duty'
+    old=number(duty) or 0
+    misses=0
+    recent=[]
+    check_at=0
+    rpm=None
+    while True:
+        vals=[number(f) for f in zones]
+        good=[t for t in vals if t is not None and 0<t<160000]
+        hot=max(good) if good else None
+        # Vendor tachometer busy-waits for one second per read.
+        if time.monotonic()>=check_at:
+            rpm=number(pwm/'speed')
+            # Share the existing measurement without additional busy waits.
+            try:
+                sample=Path('/run/dds-fan-rpm.tmp')
+                sample.write_text(f'{time.monotonic()} {rpm}\n')
+                sample.replace('/run/dds-fan-rpm')
+            except OSError:
+                pass
+            misses=misses+1 if old and not rpm else 0
+            check_at=time.monotonic()+(3 if misses else 30)
+        recent=(recent+[hot])[-5:]
+        peak=None if None in recent else max(recent)
+        new=resolve(peak,old,settings(),misses)
+        if new!=number(duty):
+            duty.write_text(str(new)+'\n')
+            print(f'peak_mC={peak} rpm={rpm} duty={new}',flush=True)
+        old=new
+        time.sleep(2)
+
+if __name__=='__main__':
+    import sys
+    if sys.argv[1:]==['--editor']:sys.exit(editor())
+    main()

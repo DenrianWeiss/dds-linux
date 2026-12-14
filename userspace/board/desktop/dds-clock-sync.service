@@ -1,0 +1,13 @@
+[Unit]
+Description=Refresh DDS PMIC offset after network time synchronization
+ConditionPathExists=/sys/devices/soc0/serial_number
+ConditionPathExists=/sys/class/rtc/rtc0/since_epoch
+
+[Service]
+Type=oneshot
+StateDirectory=dds-clock
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/local/sbin/dds-clock sync
+CapabilityBoundingSet=
+NoNewPrivileges=true
